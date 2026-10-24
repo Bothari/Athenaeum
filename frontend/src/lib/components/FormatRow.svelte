@@ -36,6 +36,7 @@
 	let busy = $state(false);
 	let searching = $state(false);
 	let results = $state<IndexerResult[] | null>(null);
+	let minRelevance = $state<number | undefined>(undefined);
 	let searchError = $state('');
 	let activeRequestId = $state<string | null>(null);
 	let narratorInput = $state('');
@@ -69,6 +70,7 @@
 			if (data.error) searchError = data.error;
 			else {
 				results = data.results ?? [];
+				minRelevance = data.min_relevance;
 				activeRequestId = requestId;
 			}
 		} catch (err) {
@@ -213,7 +215,12 @@
 
 			{#if results && activeRequestId}
 				<div class="results">
-					<ProwlarrResults {results} requestId={activeRequestId} onsuccess={onrefresh} />
+					<ProwlarrResults
+						{results}
+						{minRelevance}
+						requestId={activeRequestId}
+						onsuccess={onrefresh}
+					/>
 				</div>
 			{/if}
 

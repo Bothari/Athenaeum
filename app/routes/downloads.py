@@ -103,10 +103,28 @@ async def list_downloads():
 # surviving book still reports everything known about the release itself.
 
 
+# Sortable columns, mapped to SQL so a client cannot inject through `sort`. The
+# values are the keys the frontend table sends.
+_HISTORY_SORTS = {
+    "grabbed_at": "d.grabbed_at",
+    "title": "d.title",
+    "book_title": "b.title",
+    "indexer": "d.indexer",
+    "size": "d.size",
+    "status": "d.status",
+    "grab_source": "d.grab_source",
+    "relevance_score": "d.relevance_score",
+}
+
+
 @router.get("/downloads/history")
 async def download_history(
     book_id: str = Query(default=""),
     status: str = Query(default=""),
+    source: str = Query(default=""),
+    q: str = Query(default=""),
+    sort: str = Query(default="grabbed_at"),
+    dir: str = Query(default="desc"),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     auth: dict = Depends(require_auth),
@@ -116,6 +134,10 @@ async def download_history(
     This is the answer to "a release I grabbed has vanished from the tracker, what
     was it?" — the release title, indexer, guid and info_url are kept even when
     the request and the book are long gone.
+
+    Searching covers the release title, the book title and the indexer, because
+    all three are things you would have to hand when going back to look: you
+    remember the indexer, or the book, or a fragment of the release name.
     """
     where, params = [], []
     if book_id:
@@ -124,11 +146,35 @@ async def download_history(
     if status:
         where.append("d.status = ?")
         params.append(status)
+    if source:
+        where.append("d.grab_source = ?")
+        params.append(source)
+    if q.strip():
+        where.append(
+            "(d.title LIKE ? ESCAPE '\\' OR b.title LIKE ? ESCAPE '\\'"
+            " OR d.indexer LIKE ? ESCAPE '\\')"
+        )
+        # A release title is full of punctuation; _ and % in a user's query are
+        # almost always literal, so escape them rather than treating them as
+        # wildcards.
+        like = "%" + q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        params += [like, like, like]
     clause = ("WHERE " + " AND ".join(where)) if where else ""
 
+    order_col = _HISTORY_SORTS.get(sort, "d.grabbed_at")
+    order_dir = "ASC" if dir.lower() == "asc" else "DESC"
+    # grabbed_at breaks every tie: without it two rows from the same second could
+    # swap places between pages and the table would show a duplicate and drop a row.
+    order = f"{order_col} {order_dir}, d.grabbed_at DESC, d.id"
+
     async with get_db() as db:
+        # The book join has to be in the count too, now that `q` can match on it.
         total_row = await (
-            await db.execute(f"SELECT COUNT(*) FROM downloads d {clause}", params)
+            await db.execute(
+                f"SELECT COUNT(*) FROM downloads d"
+                f" LEFT JOIN books b ON b.id = d.book_id {clause}",
+                params,
+            )
         ).fetchone()
 
         rows = await (
@@ -147,7 +193,7 @@ async def download_history(
                       LEFT JOIN series s   ON s.id = d.series_id
                       LEFT JOIN requests r ON r.id = d.request_id
                       {clause}
-                     ORDER BY d.grabbed_at DESC
+                     ORDER BY {order}
                      LIMIT ? OFFSET ?""",
                 params + [limit, offset],
             )

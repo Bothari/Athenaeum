@@ -3,6 +3,7 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import Badge from '$lib/components/Badge.svelte';
+	import BookDownloads from '$lib/components/BookDownloads.svelte';
 	import DeleteBookDialog from '$lib/components/DeleteBookDialog.svelte';
 	import ErrorState from '$lib/components/ErrorState.svelte';
 	import FormatRow from '$lib/components/FormatRow.svelte';
@@ -240,6 +241,8 @@
 			/>
 		{/each}
 	</div>
+
+	<BookDownloads {bookId} />
 
 	<HardcoverCard
 		type="book"

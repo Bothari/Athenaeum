@@ -598,7 +598,7 @@ async def search_indexers(request_id: str):
         return {"results": [], "error": "Prowlarr not configured"}
 
     from ..services.download_clients import prowlarr_search, build_prowlarr_query, _score_result
-    from ..services.auto_search import rank_results
+    from ..services.auto_search import DEFAULT_MIN_RELEVANCE, rank_results, rejection_reason
 
     query = build_prowlarr_query(row["title"], row["author"] or "")
     general = settings.get("general", {})
@@ -606,6 +606,8 @@ async def search_indexers(request_id: str):
     allowed_formats = general.get(fmt_key) or []
     auto_cfg = settings.get("auto_search", {})
     ranking = auto_cfg.get("ranking") or []
+    min_seeders = int(auto_cfg.get("min_seeders", 1))
+    min_relevance = int(auto_cfg.get("min_relevance") or DEFAULT_MIN_RELEVANCE)
 
     try:
         raw_results = await prowlarr_search(
@@ -618,9 +620,15 @@ async def search_indexers(request_id: str):
         logger.warning("Prowlarr search failed: %s", e)
         return {"results": [], "error": str(e)}
 
-    # Apply ranking for sort order only — no hard filters, since the user picks from
-    # this list and should see everything, series packs included.
-    ranked = rank_results(raw_results, ranking, allowed_formats, min_seeders=0, filter_series_packs=False)
+    # Ranking for sort order only. The comment here used to claim there were no hard
+    # filters, but rank_results applies them unless told otherwise, so a release in a
+    # format you do not allow was being dropped silently — the one case where the
+    # list was not showing you your options. Everything is listed now, annotated
+    # with why auto-search would refuse it (ath-b9k.3).
+    ranked = rank_results(
+        raw_results, ranking, allowed_formats,
+        min_seeders=0, filter_series_packs=False, apply_filters=False,
+    )
 
     # Relevance decides the order the user reads; the ranking stack decides quality
     # order within one relevance band. Sorting the already-ranked list is stable, so
@@ -634,8 +642,16 @@ async def search_indexers(request_id: str):
     ]
     scored.sort(key=lambda pair: pair[0], reverse=True)
 
-    results = [
-        {
+    # Every release is listed, including ones auto-search would never take, because
+    # the user picking by hand is entitled to override the filters. But they need to
+    # know WHICH ones those are and why — otherwise the obvious question ("this looks
+    # fine, why didn't it get grabbed?") has no answer on screen. rejection_reason is
+    # the same function auto-search filters with, so the explanation cannot drift
+    # from the behaviour (ath-b9k.3).
+    results = []
+    for score, r in scored:
+        why = rejection_reason(r, allowed_formats, min_seeders)
+        results.append({
             "protocol": r.get("protocol"),
             "title": r.get("title"),
             "indexer": r.get("indexer"),
@@ -647,13 +663,22 @@ async def search_indexers(request_id: str):
             "leechers": r.get("leechers"),
             "age": r.get("age"),
             "score": score,
-        }
-        for score, r in scored
-    ]
+            "rejected_because": why,
+            # Two separate gates, and conflating them is what made the old 60/40
+            # colouring misleading: a release can score 95 and still be unusable.
+            "would_auto_grab": why is None and score >= min_relevance,
+        })
+
     async with get_db() as db:
         await log_request_event(db, request_id, "searched", {"query": query, "results": len(results)})
         await db.commit()
-    return {"results": results}
+    return {
+        "results": results,
+        # So the UI stops hardcoding the thresholds it colours by.
+        "min_relevance": min_relevance,
+        "min_seeders": min_seeders,
+        "allowed_formats": allowed_formats,
+    }
 
 
 @router.post("/requests/search-all")

@@ -121,15 +121,22 @@ def rank_results(
     allowed_formats: list[str],
     min_seeders: int,
     filter_series_packs: bool = True,
+    apply_filters: bool = True,
 ) -> list[dict]:
     """Filter results by hard constraints then sort by user-configured ranking stack.
 
     The hard filters live in rejection_reason, so whatever is excluded here can be
     explained to the user in the same terms.
+
+    apply_filters=False ranks without discarding anything, for the manual search
+    list where the user is entitled to override the filters — the ranking stack
+    still needs allowed_formats, because `format` is one of the sort criteria
+    (ath-b9k.3).
     """
     filtered = [
         r for r in results
-        if rejection_reason(r, allowed_formats, min_seeders, filter_series_packs) is None
+        if not apply_filters
+        or rejection_reason(r, allowed_formats, min_seeders, filter_series_packs) is None
     ]
     if not filtered or not ranking:
         return filtered

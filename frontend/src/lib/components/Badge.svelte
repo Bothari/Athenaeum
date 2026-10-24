@@ -12,6 +12,7 @@
 		| 'downloaded'
 		| 'merging'
 		| 'organizing'
+		| 'organized'
 		| 'completed'
 		| 'in_library'
 		| 'failed'
@@ -76,6 +77,7 @@
 		background: #281848;
 		color: #9060d8;
 	}
+	.badge-organized,
 	.badge-completed,
 	.badge-in_library {
 		background: #183828;
@@ -131,6 +133,7 @@
 		background: #ece0ff;
 		color: #502898;
 	}
+	:global(html.light) .badge-organized,
 	:global(html.light) .badge-completed,
 	:global(html.light) .badge-in_library {
 		background: #d8eedc;

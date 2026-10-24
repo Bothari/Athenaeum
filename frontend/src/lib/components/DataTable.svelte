@@ -27,6 +27,11 @@
 		/** Client-side filter applied after fetching. For server-side filters use
 		 *  extraParams instead — this one shrinks pages without refetching. */
 		filter?: (item: T) => boolean;
+		/** An expandable panel beneath a row, spanning every column. The parent
+		 *  owns which rows are open, via `expanded` — a table that tracked it
+		 *  internally would lose it on every refetch. */
+		detail?: Snippet<[T]>;
+		expanded?: (item: T) => boolean;
 	}
 
 	let {
@@ -37,7 +42,9 @@
 		emptyMessage = 'No items found.',
 		toolbar,
 		extraParams,
-		filter
+		filter,
+		detail,
+		expanded
 	}: Props = $props();
 
 	const DEBOUNCE_MS = 200;
@@ -202,6 +209,11 @@
 			     ever grows by appending, where index keys buy nothing. -->
 			{#each rows as item}
 				<tr>{@render row(item)}</tr>
+				{#if detail && expanded?.(item)}
+					<tr class="detail-row">
+						<td colspan={columns.length}>{@render detail(item)}</td>
+					</tr>
+				{/if}
 			{/each}
 		</tbody>
 	</table>
@@ -276,6 +288,12 @@
 		padding: 0.5rem;
 		border-bottom: 1px solid var(--border);
 		vertical-align: top;
+	}
+
+	/* The detail panel draws its own surface, so the cell gets out of the way and
+	   only keeps the padding that insets the panel from the table edge. */
+	.detail-row > td {
+		padding: 0 0.5rem 0.6rem;
 	}
 
 	.sort-btn {
