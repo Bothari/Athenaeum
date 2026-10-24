@@ -737,6 +737,7 @@ async def trigger_download(request_id: str, body: DownloadBody):
         dl_id = await create_download(
             db, release=body.model_dump(), download_client=client_name,
             download_id=download_id, request_id=request_id,
+            grab_source="manual",
         )
         await log_request_event(db, request_id, "grabbed", {
             "title": body.title, "indexer": body.indexer,

@@ -338,7 +338,8 @@ async def auto_search_request(request_id: str) -> bool:
     async with get_db() as db:
         await create_download(
             db, release=best, download_client=client_name,
-            download_id=download_id, request_id=request_id,
+            download_id=download_id, request_id=request_id, book_id=book_id,
+            grab_source="auto", relevance_score=best_score,
         )
         await log_request_event(db, request_id, "auto_search_snatched", {
             "title": best.get("title"),

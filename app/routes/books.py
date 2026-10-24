@@ -1318,6 +1318,7 @@ async def trigger_series_pack_download(
         sdl_id = await create_download(
             db, release=body.model_dump(), download_client=client_name,
             download_id=download_id, series_id=series_id, type=body.type,
+            grab_source="manual",
         )
         await db.commit()
 
