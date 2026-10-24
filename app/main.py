@@ -191,12 +191,22 @@ async def _download_monitor_tick():
                         except Exception as rm_err:
                             logger.warning("SABnzbd remove completed failed for %s: %s", row["download_id"], rm_err)
                 elif status == "failed":
+                    # Keep what the client said. Without this the only record was
+                    # 'failed', and finding out why meant querying the downloader
+                    # by hand before its history pruned the entry (ath-b9k.5).
+                    reason = info.get("reason")
                     await db.execute(
-                        "UPDATE downloads SET status='failed' WHERE id=?", (row["dl_id"],)
+                        "UPDATE downloads SET status='failed', failure_reason=?,"
+                        " updated_at=? WHERE id=?",
+                        (reason, now, row["dl_id"]),
                     )
                     await db.execute(
                         "UPDATE requests SET status='failed', updated_at=? WHERE id=?",
                         (now, row["request_id"]),
+                    )
+                    logger.info(
+                        "download failed for request %s: %s",
+                        row["request_id"], reason or "no reason given by the client",
                     )
                     await db.commit()
 
@@ -249,8 +259,9 @@ async def _download_monitor_tick():
                             logger.warning("SABnzbd remove completed failed for %s: %s", row["download_id"], rm_err)
                 elif status == "failed":
                     await db.execute(
-                        "UPDATE downloads SET status='failed', updated_at=? WHERE id=?",
-                        (now, row["id"]),
+                        "UPDATE downloads SET status='failed', failure_reason=?,"
+                        " updated_at=? WHERE id=?",
+                        (info.get("reason"), now, row["id"]),
                     )
                     await db.commit()
 

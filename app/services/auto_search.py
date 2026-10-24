@@ -186,6 +186,23 @@ async def _set_task_done(result: str):
 
 # ── Per-request search ─────────────────────────────────────────────────────────
 
+# A request is searchable when it is still waiting, or when it failed *and* its
+# most recent download also failed. The second half matters: a request that failed
+# while organizing already has the file on disk, so searching again would fetch a
+# second copy of something we hold — POST /requests/retry-failed is the tool for
+# that one. Both the single-request path and the bulk run embed this, so they
+# cannot disagree about which requests are eligible (ath-b9k.5).
+SEARCHABLE_REQUEST_SQL = """(
+    r.status = 'requested'
+    OR (
+      r.status = 'failed'
+      AND (SELECT d.status FROM downloads d
+            WHERE d.request_id = r.id
+            ORDER BY d.grabbed_at DESC LIMIT 1) = 'failed'
+    )
+)"""
+
+
 async def auto_search_request(request_id: str) -> bool:
     """Search Prowlarr for the given request and snatch the best result.
 
@@ -208,7 +225,7 @@ async def auto_search_request(request_id: str) -> bool:
                            WHERE ba.book_id = r.book_id
                            ORDER BY ba.author_position LIMIT 1) as author
                    FROM requests r JOIN books b ON b.id = r.book_id
-                   WHERE r.id = ? AND r.status = 'requested'""",
+                   WHERE r.id = ? AND """ + SEARCHABLE_REQUEST_SQL,
                 (request_id,),
             )
         ).fetchone()
@@ -267,6 +284,28 @@ async def auto_search_request(request_id: str) -> bool:
     # position 0 — scoring only that one made the request look unmatchable while the
     # standalone release sat directly beneath it. Requesting "Pines" found a 3-book
     # pack at relevance 55 and gave up, with two exact matches at 100 in the list.
+    async with get_db() as db:
+        failed_guids = {
+            g["guid"]
+            for g in await (
+                await db.execute(
+                    """SELECT DISTINCT guid FROM downloads
+                        WHERE guid IS NOT NULL AND status = 'failed'
+                          AND (request_id = ? OR (book_id = ? AND type IS ?))""",
+                    (request_id, book_id, row["type"]),
+                )
+            ).fetchall()
+            if g["guid"]
+        }
+    if failed_guids:
+        before = len(results)
+        results = [r for r in results if r.get("guid") not in failed_guids]
+        if len(results) != before:
+            logger.info(
+                "auto_search: skipping %d release(s) for %s that already failed",
+                before - len(results), request_id,
+            )
+
     scored = [
         (_score_result(r.get("title", ""), row["title"], row["author"] or ""), r)
         for r in results
@@ -369,8 +408,9 @@ async def run_auto_search_all():
         rows = await (
             await db.execute(
                 """SELECT r.id FROM requests r JOIN books b ON b.id = r.book_id
-                   WHERE r.status = 'requested' AND r.search_count < ?
-                   AND (b.release_date IS NULL OR b.release_date = '' OR b.release_date <= ?)""",
+                   WHERE r.search_count < ?
+                   AND (b.release_date IS NULL OR b.release_date = '' OR b.release_date <= ?)
+                   AND """ + SEARCHABLE_REQUEST_SQL,
                 (max_attempts, today),
             )
         ).fetchall()

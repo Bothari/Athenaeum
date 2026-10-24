@@ -453,12 +453,19 @@ class QBittorrentClient:
         )
         return {
             "status": _qbit_state(state),
+            "reason": _QBIT_FAILURE_REASONS.get(state),
             "progress": t.get("progress", 0),
             "eta": t.get("eta", -1),
             "speed": t.get("dlspeed", 0),
             "path": path,
             "size": t.get("size", 0),
         }
+
+
+_QBIT_FAILURE_REASONS = {
+    "error": "the client reported an error",
+    "missingFiles": "the downloaded files are missing",
+}
 
 
 def _qbit_state(state: str) -> str:
@@ -585,7 +592,9 @@ class SABnzbdClient:
                 if status == "completed":
                     return {"status": "completed", "progress": 1.0, "path": path, "eta": "", "speed": 0, "size": 0}
                 if status == "failed":
-                    return {"status": "failed", "progress": 0, "path": "", "eta": "", "speed": 0, "size": 0}
+                    return {"status": "failed", "progress": 0, "path": "", "eta": "",
+                            "speed": 0, "size": 0,
+                            "reason": (slot.get("fail_message") or "").strip() or None}
 
         return {"status": "unknown"}
 
@@ -672,7 +681,8 @@ class DelugeClient:
 
     async def check(self, torrent_hash: str) -> dict:
         """Returns {'status': normalised_str, 'progress': 0-1, 'eta': int, 'speed': int, 'path': str}."""
-        fields = ["state", "progress", "save_path", "name", "eta", "download_payload_rate", "total_size"]
+        fields = ["state", "progress", "save_path", "name", "eta",
+                  "download_payload_rate", "total_size", "message"]
         async with httpx.AsyncClient(timeout=10.0) as client:
             await self._login(client)
             info = await self._call(client, "core.get_torrent_status", [torrent_hash, fields])
@@ -690,7 +700,9 @@ class DelugeClient:
             return {"status": "completed", "progress": 1.0, "path": full_path,
                     "eta": 0, "speed": 0, "size": info.get("total_size", 0)}
         if state == "error":
-            return {"status": "failed", "progress": 0, "path": "", "eta": 0, "speed": 0, "size": 0}
+            return {"status": "failed", "progress": 0, "path": "", "eta": 0,
+                    "speed": 0, "size": 0,
+                    "reason": (info.get("message") or "").strip() or None}
 
         return {"status": "downloading", "progress": progress, "path": "",
                 "eta": info.get("eta", -1), "speed": info.get("download_payload_rate", 0),

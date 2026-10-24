@@ -358,7 +358,14 @@ async def delete_request(request_id: str, auth: dict = Depends(require_auth)):
 
 @router.post("/requests/retry-failed")
 async def retry_failed_requests(auth: dict = Depends(require_admin)):
-    """Trigger an ABS library scan then re-run the organize pipeline for every failed request."""
+    """Scan the ABS library, then re-run ORGANIZE for every failed request.
+
+    This is the right tool when the file arrived and filing it failed. It is the
+    wrong one when the download itself failed, because there is nothing on disk to
+    organize — it then logs "no download_path" and leaves the request failed,
+    which reads as the retry being broken. POST /requests/retry-search is the
+    counterpart for that case (ath-b9k.5).
+    """
     import asyncio as _asyncio
     from ..services.organizer import auto_organize
 
@@ -532,6 +539,40 @@ async def get_request_downloads(request_id: str):
         }
         for r in rows
     ]
+
+
+@router.post("/requests/retry-search")
+async def retry_failed_searches(auth: dict = Depends(require_admin)):
+    """Search again for requests whose DOWNLOAD failed, and grab if something fits.
+
+    Distinct from retry-failed, which re-organizes. A request is only eligible
+    here when its most recent download failed: if the file landed and organizing
+    broke, the request is also 'failed' but searching again would fetch something
+    already on disk.
+
+    auto_search_request skips any release whose guid already failed for this
+    request, so this cannot simply re-snatch the broken one.
+    """
+    import asyncio as _asyncio
+
+    from ..services.auto_search import auto_search_request
+
+    async with get_db() as db:
+        rows = await (
+            await db.execute(
+                """SELECT r.id FROM requests r
+                    WHERE r.status = 'failed'
+                      AND (SELECT d.status FROM downloads d
+                            WHERE d.request_id = r.id
+                            ORDER BY d.grabbed_at DESC LIMIT 1) = 'failed'"""
+            )
+        ).fetchall()
+
+    ids = [r["id"] for r in rows]
+    for rid in ids:
+        _asyncio.create_task(auto_search_request(rid))
+    logger.info("retry-search: re-searching %d request(s) whose download failed", len(ids))
+    return {"ok": True, "count": len(ids)}
 
 
 @router.post("/requests/{request_id}/search-indexers")

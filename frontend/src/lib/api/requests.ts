@@ -86,8 +86,17 @@ export function rejectBook(bookId: string): Promise<unknown> {
 	return request<unknown>(`/requests/book/${bookId}/reject`, { method: 'POST' });
 }
 
+/** Re-runs the ORGANIZE step for every failed request. Right when the file
+ *  arrived and filing it failed; a no-op when the download itself failed, since
+ *  there is nothing on disk yet — that is what retrySearch is for. */
 export function retryFailed(): Promise<{ count: number }> {
 	return request<{ count: number }>('/requests/retry-failed', { method: 'POST' });
+}
+
+/** Searches the indexers again for requests whose download failed. Only those:
+ *  a request that failed while organizing already has its file. */
+export function retrySearch(): Promise<{ count: number }> {
+	return request<{ count: number }>('/requests/retry-search', { method: 'POST' });
 }
 
 export interface ManualRequestBody {
