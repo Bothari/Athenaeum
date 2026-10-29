@@ -31,6 +31,21 @@ export function organizeRequest(id: string): Promise<unknown> {
 	return request<unknown>(`/requests/${id}/organize`, { method: 'POST' });
 }
 
+/** Searches for a book WITHOUT creating a request for it.
+ *
+ *  Use this whenever the user is only looking. searchIndexers is bound to a
+ *  request, which is why the replacement flow used to create one just to be able
+ *  to search — and that quietly handed the book to auto-search. */
+export function searchIndexersForBook(
+	bookId: string,
+	type: FormatType
+): Promise<SearchIndexersResult> {
+	return request<SearchIndexersResult>(
+		`/books/${bookId}/search-indexers?type=${type}`,
+		{ method: 'POST' }
+	);
+}
+
 export function searchIndexers(id: string): Promise<SearchIndexersResult> {
 	return request<SearchIndexersResult>(`/requests/${id}/search-indexers`, { method: 'POST' });
 }

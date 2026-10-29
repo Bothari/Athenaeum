@@ -6,13 +6,19 @@
 
 	interface Props {
 		results: IndexerResult[];
-		requestId: string;
+		/** The request to grab against, when one already exists. */
+		requestId?: string;
+		/** Supplied instead of requestId when the request does not exist yet — a
+		 *  replacement for a format already held. Called only when the user actually
+		 *  grabs something, so merely looking at the list creates nothing. Returns
+		 *  null if the request could not be created. */
+		ensureRequestId?: () => Promise<string | null>;
 		/** The relevance threshold the backend is using, for honest explanations. */
 		minRelevance?: number;
 		onsuccess?: () => void;
 	}
 
-	let { results, requestId, minRelevance, onsuccess }: Props = $props();
+	let { results, requestId, ensureRequestId, minRelevance, onsuccess }: Props = $props();
 
 	const SORTS = [
 		{ key: 'relevance', label: 'Best match' },
@@ -72,7 +78,14 @@
 	async function grab(result: IndexerResult, key: string) {
 		grabbing = key;
 		try {
-			await downloadResult(requestId, result);
+			// The request is created here, at the point of actually taking a release,
+			// rather than up front to make searching possible.
+			const id = requestId ?? (await ensureRequestId?.());
+			if (!id) {
+				toasts.error('Could not create the request to download into.');
+				return;
+			}
+			await downloadResult(id, result);
 			grabbed = new Set(grabbed).add(key);
 			toasts.success('Download started!');
 			onsuccess?.();
@@ -108,7 +121,7 @@
 		{#if rejectedCount > 0}
 			<label class="check">
 				<input type="checkbox" bind:checked={hideRejected} />
-				Hide {rejectedCount} auto-search would skip
+				Hide {rejectedCount} skipped
 			</label>
 		{/if}
 	</div>
@@ -149,16 +162,22 @@
 		margin-bottom: 0.4rem;
 	}
 
-	/* Font size stays at the inherited 16px: anything smaller makes iOS Safari zoom
-	   the page on focus. Shrink with padding instead. */
+	/* Appearance comes from the base select rule in app.css. Only layout here.
+	   Each control grows to share a row and may shrink to nothing, because at
+	   16px (mandatory, see app.css) three or four of them do not fit a phone on
+	   one line and must wrap into pairs rather than overflow. */
 	.controls select {
-		padding: 0.15rem 0.3rem;
+		flex: 1 1 auto;
+		min-width: 0;
 	}
 
 	.check {
 		display: flex;
 		align-items: center;
 		gap: 0.3rem;
+		/* Sized on the label text, not stretched: a checkbox with a wide hit area
+		   either side of it looks like a mistake. */
+		flex: 0 0 auto;
 		font-size: 0.8rem;
 		color: var(--text-dim);
 	}

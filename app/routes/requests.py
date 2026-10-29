@@ -592,6 +592,55 @@ async def search_indexers(request_id: str):
     if not row:
         raise HTTPException(status_code=404, detail="Request not found")
 
+    return await _search_releases(
+        row["type"], row["title"], row["author"] or "", request_id=request_id
+    )
+
+
+@router.post("/books/{book_id}/search-indexers")
+async def search_indexers_for_book(
+    book_id: str,
+    type: str = Query(..., pattern="^(audiobook|ebook)$"),
+    auth: dict = Depends(require_admin),
+):
+    """Search Prowlarr for a book, without creating a request for it.
+
+    Looking at what is available is not the same act as asking for it. The book
+    detail page had no way to express that: searching went through
+    /requests/{id}/search-indexers, so to search a format you already held the UI
+    created a replacement request first and searched against that. A button
+    labelled "Search Prowlarr" therefore enlisted the book in automated
+    downloading, and auto-search would grab something unattended on its next run.
+    Observed on Good Omens, 2026-10-29.
+
+    The request is now created at grab time, by the endpoint that actually takes a
+    release.
+    """
+    async with get_db() as db:
+        row = await (
+            await db.execute(
+                """SELECT b.title,
+                          (SELECT a.name FROM authors a JOIN book_authors ba ON ba.author_id = a.id
+                           WHERE ba.book_id = b.id ORDER BY ba.author_position LIMIT 1) as author
+                   FROM books b WHERE b.id = ?""",
+                (book_id,),
+            )
+        ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Book not found")
+
+    return await _search_releases(type, row["title"], row["author"] or "")
+
+
+async def _search_releases(
+    book_type: str, title: str, author: str, request_id: str | None = None
+) -> dict:
+    """Shared body of both search endpoints.
+
+    request_id only decides whether the search is recorded against a request; it
+    never affects what is searched for or how results are judged, so the two
+    endpoints cannot return different verdicts for the same book.
+    """
     settings = await get_settings()
     prowlarr_settings = settings.get("prowlarr", {})
     if not prowlarr_settings.get("url") or not prowlarr_settings.get("api_key"):
@@ -600,9 +649,9 @@ async def search_indexers(request_id: str):
     from ..services.download_clients import prowlarr_search, build_prowlarr_query, _score_result
     from ..services.auto_search import DEFAULT_MIN_RELEVANCE, rank_results, rejection_reason
 
-    query = build_prowlarr_query(row["title"], row["author"] or "")
+    query = build_prowlarr_query(title, author)
     general = settings.get("general", {})
-    fmt_key = "allowed_audiobook_formats" if row["type"] == "audiobook" else "allowed_ebook_formats"
+    fmt_key = "allowed_audiobook_formats" if book_type == "audiobook" else "allowed_ebook_formats"
     allowed_formats = general.get(fmt_key) or []
     auto_cfg = settings.get("auto_search", {})
     ranking = auto_cfg.get("ranking") or []
@@ -612,8 +661,8 @@ async def search_indexers(request_id: str):
     try:
         raw_results = await prowlarr_search(
             prowlarr_settings, query,
-            book_type=row["type"],
-            title=row["title"], author=row["author"] or "",
+            book_type=book_type,
+            title=title, author=author,
             allowed_formats=allowed_formats,
         )
     except Exception as e:
@@ -637,7 +686,7 @@ async def search_indexers(request_id: str):
     # Pines 1-3 pack first. That is the same fault auto-search had, where it was
     # worse because nothing was shown at all.
     scored = [
-        (_score_result(r.get("title", ""), row["title"], row["author"] or ""), r)
+        (_score_result(r.get("title", ""), title, author), r)
         for r in ranked
     ]
     scored.sort(key=lambda pair: pair[0], reverse=True)
@@ -669,9 +718,11 @@ async def search_indexers(request_id: str):
             "would_auto_grab": why is None and score >= min_relevance,
         })
 
-    async with get_db() as db:
-        await log_request_event(db, request_id, "searched", {"query": query, "results": len(results)})
-        await db.commit()
+    if request_id:
+        async with get_db() as db:
+            await log_request_event(db, request_id, "searched",
+                                    {"query": query, "results": len(results)})
+            await db.commit()
     return {
         "results": results,
         # So the UI stops hardcoding the thresholds it colours by.
