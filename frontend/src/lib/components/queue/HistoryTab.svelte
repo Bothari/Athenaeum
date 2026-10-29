@@ -125,6 +125,13 @@
 </DataTable>
 
 <style>
+	/* Appearance comes from the base select rule in app.css; these two sit in
+	   DataTable's toolbar beside its filter input, which flexes, so they only need
+	   to be allowed to wrap rather than squeeze it off the row on a phone. */
+	select {
+		flex: 0 1 auto;
+	}
+
 	.dim {
 		color: var(--text-dim);
 	}

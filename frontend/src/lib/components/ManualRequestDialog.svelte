@@ -110,10 +110,6 @@
 		width: 100%;
 		padding: 0.4rem 0.6rem;
 		margin-bottom: 0.85rem;
-		background: var(--bg);
-		color: var(--text);
-		border: 1px solid var(--border);
-		border-radius: var(--radius);
 	}
 
 	input:focus,

@@ -202,13 +202,6 @@
 {/key}
 
 <style>
-	select {
-		padding: 0.35rem 0.5rem;
-		background: var(--bg);
-		color: var(--text);
-		border: 1px solid var(--border);
-		border-radius: var(--radius);
-	}
 
 	.toggle {
 		display: flex;

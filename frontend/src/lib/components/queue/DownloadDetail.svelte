@@ -98,7 +98,7 @@
 	}
 
 	.mono {
-		font-family: var(--mono, ui-monospace, monospace);
+		font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 		font-size: 0.78rem;
 	}
 
