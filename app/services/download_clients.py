@@ -69,9 +69,39 @@ async def prowlarr_get_indexer_ids_for_tags(url: str, api_key: str, tags: list[s
         ]
 
 
+# Categories sent to Prowlarr per format.
+#
+# Ebook was 7020 (Books/EBook) alone, which silently hid valid releases: indexers
+# do not agree on where a book goes. Measured against the live Prowlarr on
+# 2026-10-29 — IPTorrents does not declare 7020 AT ALL, so it had been returning
+# nothing for every ebook search ever run. Widening added 4 and 9 results for two
+# test books, all from indexers that had been contributing zero, and no indexer
+# lost a single result.
+#
+# Two things make this safe, both checked rather than assumed:
+#
+#  1. Prowlarr intersects per-indexer. Asking a Torznab indexer directly for a
+#     category it does not declare matches nothing rather than being ignored, so
+#     a static wide list would be the wrong fix against raw Torznab. Prowlarr's
+#     aggregate /api/v1/search knows each indexer's declared capabilities and
+#     narrows per indexer, so the wide list costs nothing where it does not apply.
+#     Verified: adding 7040/7050/7060 did not reduce results from NZBgeek or
+#     Nzb.su, which declare neither.
+#  2. Widening ebook leaks no audiobooks. The added releases were epub, azw3,
+#     mobi, cbz and cbr only; comics are then rejected by allowed_ebook_formats.
+#
+# AUDIOBOOK DELIBERATELY STAYS 3030. Widening it into the book tree looked
+# tempting — 22 results became 37 for "Good Omens" — but every added item was an
+# EBOOK (mobi, azw3, epub, pdf), and 3 of 15 had no detectable format in the
+# title at all. rejection_reason only rejects a format it can detect, so those
+# three would have been live candidates for an audiobook request. 3030 is what
+# indexers actually use for audiobooks; leave it alone.
+#
+# Which categories an indexer uses is really an indexer property, so this may
+# eventually belong in settings rather than here (ath-66m).
 PROWLARR_CATEGORIES = {
     "audiobook": [3030],
-    "ebook": [7020],
+    "ebook": [7000, 7020, 7040, 7050, 7060],
 }
 
 
