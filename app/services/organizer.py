@@ -194,6 +194,48 @@ async def delete_format_files(settings: dict, db, book_id: str, book_type: str) 
     return {"removed": removed, "failed": failed, "dir_removed": dir_removed, "dir": found["dir"]}
 
 
+def _preexisting_media(dest_dir: Path, book_type: str) -> set[Path]:
+    """The format's media files already sitting in the destination, before a new
+    download is placed there.
+
+    Snapshotting these up front is what makes replacing a book safe. The cleanup
+    used to run afterwards and match on "same extension as something I just
+    placed", which only replaces like with like: a .m4a replaced by a merged .m4b
+    left the .m4a sitting beside it, and ABS then read one item as two audiobooks.
+    Scoped to this format's media extensions, so a sidecar gets rewritten rather
+    than deleted and an unrecognised file is never touched.
+    """
+    if not dest_dir.is_dir():
+        return set()
+    exts = _FORMAT_EXTS.get(book_type, set())
+    return {
+        entry.resolve()
+        for entry in dest_dir.iterdir()
+        if entry.is_file() and entry.suffix.lower() in exts
+    }
+
+
+async def _remove_superseded(preexisting: set[Path], placed: set[Path]) -> list[str]:
+    """Delete the old files that the new download did not overwrite in place.
+
+    Called only after the new files are safely in the destination: deleting first
+    would mean a download that turns out to be unusable costs you the copy you
+    already had. Compared by resolved path so a new file written over an old one
+    at the same name is not then deleted as stale.
+    """
+    removed = []
+    for old in sorted(preexisting - placed):
+        try:
+            await asyncio.to_thread(old.unlink)
+            removed.append(str(old))
+            logger.info("auto_organize: removed superseded file %s", old)
+        except OSError as e:
+            # Not fatal. The new book is already in place; a leftover is a mess to
+            # clean up by hand, losing the new copy would be worse.
+            logger.warning("auto_organize: could not remove superseded %s: %s", old, e)
+    return removed
+
+
 def _dedup_dest(dest: Path) -> Path:
     if not dest.exists():
         return dest
@@ -632,6 +674,9 @@ async def auto_organize(request_id: str):
             await db.commit()
 
         dest_dir = _build_dest_dir(settings, book_type, author, title)
+        # Taken before mkdir/placement so a replacement knows what was already
+        # here. Nothing is deleted until the new files have landed.
+        preexisting = _preexisting_media(dest_dir, book_type)
         dest_dir.mkdir(parents=True, exist_ok=True)
 
         organized_filenames: set[str] = set()
@@ -678,13 +723,6 @@ async def auto_organize(request_id: str):
                         await asyncio.to_thread(shutil.copy2, str(cover_file), str(dst))
                     else:
                         await asyncio.to_thread(shutil.move, str(cover_file), str(dst))
-            # Remove stale files with the same extension as newly placed files.
-            # Different extensions are left alone (e.g. a pdf alongside an epub).
-            placed_exts = {Path(f).suffix.lower() for f in organized_filenames}
-            for old in dest_dir.iterdir():
-                if old.is_file() and old.suffix.lower() in placed_exts and old.name not in organized_filenames:
-                    await asyncio.to_thread(old.unlink)
-                    logger.info("auto_organize: removed replaced file %s", old)
         elif src.is_file():
             ext = src.suffix.lower()
             fname = f"{safe_title} - {safe_author}{ext}"
@@ -695,11 +733,6 @@ async def auto_organize(request_id: str):
                     await asyncio.to_thread(shutil.copy2, str(src), str(dest_file))
                 else:
                     await asyncio.to_thread(shutil.move, str(src), str(dest_file))
-            # Remove stale files with the same extension.
-            for old in dest_dir.iterdir():
-                if old.is_file() and old.suffix.lower() == ext and old.name != fname:
-                    await asyncio.to_thread(old.unlink)
-                    logger.info("auto_organize: removed replaced file %s", old)
         else:
             # Source is gone — check if a previous organize attempt already moved files to dest.
             # This happens when the move succeeded but the ABS poll timed out and marked failed.
@@ -720,6 +753,14 @@ async def auto_organize(request_id: str):
                     await set_request_status(db, request_id, "failed", _now(), book_id=book_id, extra={"reason": "source path missing"})
                     await db.commit()
                 return
+
+        # Now that the new files are in place, retire whatever they replaced. In the
+        # resume branch above the existing files ARE the new ones, so they appear in
+        # both sets and nothing is removed — correct by construction rather than by
+        # a special case.
+        await _remove_superseded(
+            preexisting, {(dest_dir / name).resolve() for name in organized_filenames}
+        )
 
         # Update merge_jobs.organized_path if present
         async with get_db() as db:
