@@ -359,3 +359,53 @@ class TestTestWithUnsavedValues:
         result = _merge_with_saved(saved, {"url": "http://new", "api_key": "newkey"})
         assert result["url"] == "http://new"
         assert result["api_key"] == "newkey"
+
+
+# ── ath-b9k.4: the organize path template is validated on save ────────────────
+
+class TestOrganizePathTemplateValidation:
+    """Rejected at save time, not at organize time. A typo discovered when a
+    download lands is a finished file with nowhere to go, surfacing as a failed
+    request hours later."""
+
+    @pytest.mark.asyncio
+    async def test_a_valid_template_is_accepted(self, client):
+        resp = await client.put("/api/settings", json={
+            "general": {"organize_path_template": "english/{author}/{title}"}})
+        assert resp.status_code == 200, resp.text
+
+    @pytest.mark.asyncio
+    async def test_an_unknown_variable_is_rejected_and_named(self, client):
+        resp = await client.put("/api/settings", json={
+            "general": {"organize_path_template": "{language}/{title}"}})
+        assert resp.status_code == 400
+        detail = resp.json()["detail"]
+        assert "{language}" in detail
+        assert "{author}" in detail, "the error should list what is available"
+
+    @pytest.mark.asyncio
+    async def test_a_path_escape_is_rejected(self, client):
+        for bad in ("../{title}", "/mnt/books/{title}", "{author}/../../{title}"):
+            resp = await client.put("/api/settings", json={
+                "general": {"organize_path_template": bad}})
+            assert resp.status_code == 400, f"{bad!r} was accepted"
+
+    @pytest.mark.asyncio
+    async def test_an_unmatched_brace_is_rejected(self, client):
+        resp = await client.put("/api/settings", json={
+            "general": {"organize_path_template": "{author/{title}"}})
+        assert resp.status_code == 400
+
+    @pytest.mark.asyncio
+    async def test_a_blank_template_is_allowed_and_means_the_default(self, client):
+        """Clearing the field is how a user goes back to {author}/{title}; it must
+        not be read as an invalid empty template."""
+        resp = await client.put("/api/settings", json={
+            "general": {"organize_path_template": ""}})
+        assert resp.status_code == 200, resp.text
+
+    @pytest.mark.asyncio
+    async def test_other_general_settings_still_save_without_a_template(self, client):
+        resp = await client.put("/api/settings", json={
+            "general": {"separate_type_dirs": True}})
+        assert resp.status_code == 200, resp.text

@@ -24,7 +24,7 @@ EXPECTED_TABLES = {
 async def test_migrations_set_user_version(db_path):
     async with aiosqlite.connect(db_path) as db:
         row = await (await db.execute("PRAGMA user_version")).fetchone()
-        assert row[0] == 18
+        assert row[0] == 19
 
 
 async def test_all_tables_created(db_path):
@@ -63,7 +63,7 @@ async def test_migrations_are_idempotent(tmp_path, monkeypatch):
     await init_db()
     async with aiosqlite.connect(path) as db:
         row = await (await db.execute("PRAGMA user_version")).fetchone()
-        assert row[0] == 18
+        assert row[0] == 19
 
 
 @pytest.mark.asyncio
@@ -105,8 +105,8 @@ async def test_migration_16_keeps_the_two_meanings_of_completed_apart(tmp_path, 
             " VALUES ('d1','r1','guid-d1','completed','t')")
         # A real v15 database has these from SCHEMA_V1. The fixture only builds
         # what migration 16 touches, so later migrations that reach other tables
-        # need them present too — 17 rewrites book_series positions, and 18
-        # backfills downloads.book_id from requests.
+        # need them present too — 17 rewrites book_series positions, 18 backfills
+        # downloads.book_id from requests, and 19 adds a column to book_formats.
         await db.execute("""CREATE TABLE book_series (
             id TEXT PRIMARY KEY, book_id TEXT NOT NULL, series_id TEXT NOT NULL,
             position TEXT, created_at TEXT NOT NULL, UNIQUE(book_id, series_id))""")
@@ -120,6 +120,14 @@ async def test_migration_16_keeps_the_two_meanings_of_completed_apart(tmp_path, 
         await db.execute(
             "INSERT INTO requests (id, book_id, type, status, created_at, updated_at)"
             " VALUES ('r1','b1','ebook','downloaded','t','t')")
+        await db.execute("""CREATE TABLE book_formats (
+            id TEXT PRIMARY KEY, book_id TEXT NOT NULL, type TEXT NOT NULL,
+            narrator TEXT NOT NULL DEFAULT '', abs_id TEXT, abs_url TEXT,
+            fulfilled_by_request_id TEXT, created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL, UNIQUE(book_id, type, narrator))""")
+        await db.execute(
+            "INSERT INTO book_formats (id, book_id, type, created_at, updated_at)"
+            " VALUES ('bf1','b1','ebook','t','t')")
         await db.execute("PRAGMA user_version = 15")
         await db.commit()
 
@@ -127,7 +135,12 @@ async def test_migration_16_keeps_the_two_meanings_of_completed_apart(tmp_path, 
 
     async with aiosqlite.connect(db_file) as db:
         cur = await db.execute("PRAGMA user_version")
-        assert (await cur.fetchone())[0] == 18
+        assert (await cur.fetchone())[0] == 19
+
+        # 19 added it; a fixture built before book_formats existed would have
+        # failed the ALTER rather than reaching here.
+        cur = await db.execute("PRAGMA table_info(book_formats)")
+        assert "organized_path" in [r[1] for r in await cur.fetchall()]
 
         cur = await db.execute("SELECT id, status, kind FROM downloads ORDER BY id")
         rows = {r[0]: (r[1], r[2]) for r in await cur.fetchall()}

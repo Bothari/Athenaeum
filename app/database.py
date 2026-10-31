@@ -586,6 +586,22 @@ async def _run_migrations(db):
         await db.execute("CREATE INDEX idx_downloads_grabbed ON downloads(grabbed_at)")
         await db.execute("PRAGMA user_version = 18")
 
+    if current < 19:
+        # Record where a format was actually organized to.
+        #
+        # Until now the destination was only ever re-derived from the book's author
+        # and title, which resolve_format_files openly called a guess: a Hardcover
+        # title rewrite already orphaned the files from delete. Making the layout
+        # user-configurable (ath-b9k.4) turns that from a corner case into a
+        # certainty — the moment someone edits their template, every previously
+        # organized book becomes unfindable, so delete would silently do nothing
+        # and a replacement could not supersede the old copy.
+        #
+        # Nullable, and derivation stays as the fallback: existing rows have no
+        # recorded path and must keep working.
+        await db.execute("ALTER TABLE book_formats ADD COLUMN organized_path TEXT")
+        await db.execute("PRAGMA user_version = 19")
+
     await db.commit()
 
 

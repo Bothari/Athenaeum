@@ -77,6 +77,19 @@ async def put_settings_route(body: dict):
                 if k in PATH_KEYS and v and not os.path.exists(v):
                     raise HTTPException(status_code=400, detail=f"Path does not exist: {v}")
 
+    # Rejected here rather than at organize time: a template typo found when a
+    # download lands is a finished file with nowhere to go, surfacing as a failed
+    # request hours later (ath-b9k.4).
+    general = body.get("general")
+    if isinstance(general, dict) and "organize_path_template" in general:
+        template = general.get("organize_path_template")
+        if template not in (None, ""):
+            from ..services.organizer import path_template_errors
+
+            errors = path_template_errors(template)
+            if errors:
+                raise HTTPException(status_code=400, detail=" ".join(errors))
+
     if "schedule" in body and isinstance(body["schedule"], dict):
         for field, expr in body["schedule"].items():
             if expr:
