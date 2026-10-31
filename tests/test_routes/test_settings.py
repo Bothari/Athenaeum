@@ -409,3 +409,53 @@ class TestOrganizePathTemplateValidation:
         resp = await client.put("/api/settings", json={
             "general": {"separate_type_dirs": True}})
         assert resp.status_code == 200, resp.text
+
+
+class TestTypeDirectoryConflict:
+    """{type_directory} places the type folder itself, so having
+    separate_type_dirs on as well would produce Audiobooks/Audiobooks/...
+
+    Refused rather than silently de-duplicated: quietly doing something other
+    than what the template says is how the "Search Prowlarr" button came to
+    create requests.
+    """
+
+    @pytest.mark.asyncio
+    async def test_the_pair_is_refused(self, client):
+        resp = await client.put("/api/settings", json={"general": {
+            "separate_type_dirs": True,
+            "organize_path_template": "{type_directory}/{author}/{title}"}})
+        assert resp.status_code == 400
+        assert "twice" in resp.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_the_hyphenated_spelling_is_caught_too(self, client):
+        resp = await client.put("/api/settings", json={"general": {
+            "separate_type_dirs": True,
+            "organize_path_template": "{type-directory}/{title}"}})
+        assert resp.status_code == 400
+
+    @pytest.mark.asyncio
+    async def test_it_is_accepted_with_separate_type_dirs_off(self, client):
+        resp = await client.put("/api/settings", json={"general": {
+            "separate_type_dirs": False,
+            "organize_path_template": "{type_directory}/{author}/{title}"}})
+        assert resp.status_code == 200, resp.text
+
+    @pytest.mark.asyncio
+    async def test_the_conflict_is_judged_on_the_merged_state(self, client):
+        """save_settings deep-merges, so a PUT carrying only ONE of the two keys
+        still decides whether the pair conflicts. Checking the body alone would
+        let the conflict in through two separate saves."""
+        ok = await client.put("/api/settings", json={"general": {
+            "separate_type_dirs": False,
+            "organize_path_template": "{type_directory}/{title}"}})
+        assert ok.status_code == 200, ok.text
+
+        # Now turn the prefix mechanism back on, without mentioning the template.
+        resp = await client.put("/api/settings", json={
+            "general": {"separate_type_dirs": True}})
+        assert resp.status_code == 400, (
+            "the saved template still uses {type_directory}, so this would have "
+            "produced a doubled folder"
+        )

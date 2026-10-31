@@ -68,8 +68,12 @@ class TestRendering:
         assert render_path_template("{language}/{title}", VALUES) == ["Good Omens"]
 
     def test_every_advertised_variable_actually_substitutes(self):
+        """type_directory is injected by _build_dest_dir from settings rather than
+        coming from book metadata, so it is supplied here explicitly — the point
+        is that no advertised name falls through as a literal."""
+        values = {**VALUES, "type_directory": "Audiobooks"}
         for var in PATH_TEMPLATE_VARS:
-            out = render_path_template("{" + var + "}", VALUES)
+            out = render_path_template("{" + var + "}", values)
             assert out and "{" not in out[0], f"{var} did not substitute"
 
 
@@ -183,3 +187,79 @@ class TestBackwardCompatibility:
         assert str(_build_dest_dir(s, "audiobook", standalone)) == (
             "/output/Audiobooks/Terry Pratchett/Good Omens"
         )
+
+
+class TestTypeDirectory:
+    """{type_directory} resolves to the configured Audiobooks/Ebooks folder.
+
+    Added so the template can express the type split itself, which the
+    separate_type_dirs + prefix settings do today. {type} alone could not: it
+    renders the internal format name ('audiobook'), not the configured folder
+    ('Audiobooks'), and a literal cannot vary because ONE template serves BOTH
+    formats.
+    """
+
+    GENERAL = {"output_dir": "/output", "separate_type_dirs": False,
+               "audiobook_prefix": "Audiobooks", "ebook_prefix": "Ebooks"}
+
+    def test_it_reproduces_the_prefix_layout_for_both_formats(self):
+        s = {"general": {**self.GENERAL,
+                         "organize_path_template": "{type_directory}/{author}/{title}"}}
+        assert str(_build_dest_dir(s, "audiobook", VALUES)) == (
+            "/output/Audiobooks/Terry Pratchett/Good Omens")
+        assert str(_build_dest_dir(s, "ebook", {**VALUES, "type": "ebook"})) == (
+            "/output/Ebooks/Terry Pratchett/Good Omens")
+
+    def test_type_alone_is_the_internal_name_not_the_folder(self):
+        """Pins why this variable had to exist at all."""
+        s = {"general": {**self.GENERAL, "organize_path_template": "{type}/{title}"}}
+        assert str(_build_dest_dir(s, "audiobook", VALUES)) == "/output/audiobook/Good Omens"
+
+    def test_an_unset_prefix_drops_the_level(self):
+        s = {"general": {**self.GENERAL, "audiobook_prefix": "",
+                         "organize_path_template": "{type_directory}/{title}"}}
+        assert str(_build_dest_dir(s, "audiobook", VALUES)) == "/output/Good Omens"
+
+    def test_the_prefix_is_sanitised_like_any_other_level(self):
+        """A prefix is user input too. Slashes are stripped rather than creating
+        levels, and leading dots go, so it cannot climb out of the output dir."""
+        s = {"general": {**self.GENERAL, "audiobook_prefix": "../Audio/books",
+                         "organize_path_template": "{type_directory}/{title}"}}
+        assert str(_build_dest_dir(s, "audiobook", VALUES)) == (
+            "/output/Audiobooks/Good Omens")
+
+
+class TestHyphensAreAccepted:
+    """A hyphen is what most people reach for, and rejecting it produced
+    'Unmatched {', which explains nothing. Folded to underscore, so there is one
+    canonical name with a forgiving parser."""
+
+    def test_both_spellings_render_identically(self):
+        a = render_path_template("{series-position} - {title}", VALUES)
+        b = render_path_template("{series_position} - {title}", VALUES)
+        assert a == b == ["3 - Good Omens"]
+
+    def test_both_spellings_validate(self):
+        assert path_template_errors("{type-directory}/{author}/{title}") == []
+        assert path_template_errors("{type_directory}/{author}/{title}") == []
+
+    def test_a_misspelling_is_still_caught_either_way(self):
+        for bad in ("{type-directoree}/{title}", "{type_directoree}/{title}"):
+            errors = path_template_errors(bad)
+            assert errors and "Unknown variable" in errors[0], bad
+
+    def test_a_hyphenated_unknown_is_never_written_into_a_folder_name(self):
+        """Before the parser accepted hyphens, {type-directory} fell through as a
+        literal and would have become a directory called "{type-directory}"."""
+        out = render_path_template("{nope-nope}/{title}", VALUES)
+        assert out == ["Good Omens"]
+
+
+def test_template_uses_type_directory_detects_both_spellings():
+    from app.services.organizer import template_uses_type_directory as uses
+
+    assert uses("{type-directory}/{title}")
+    assert uses("{type_directory}/{title}")
+    assert not uses("{type}/{title}")
+    assert not uses("{author}/{title}")
+    assert not uses("")

@@ -56,11 +56,20 @@ def _sanitise_path_component(s: str) -> str:
 # offered as its own fallback.
 PATH_TEMPLATE_VARS = (
     "author", "title", "series", "series_position", "year", "narrator", "type",
+    "type_directory",
 )
 
 DEFAULT_PATH_TEMPLATE = "{author}/{title}"
 
-_TEMPLATE_VAR_RE = re.compile(r"\{([a-z_]+)\}")
+# Hyphens are accepted and folded to underscores, so {type-directory} and
+# {type_directory} are the same variable. Underscore is the canonical spelling
+# (it matches {series_position}), but a hyphen is what most people reach for and
+# the alternative was rejecting it with "Unmatched {", which explains nothing.
+_TEMPLATE_VAR_RE = re.compile(r"\{([a-z][a-z_-]*)\}")
+
+
+def _canonical_var(name: str) -> str:
+    return name.replace("-", "_")
 
 
 def path_template_errors(template: str) -> list[str]:
@@ -75,7 +84,8 @@ def path_template_errors(template: str) -> list[str]:
         return ["The path template cannot be empty."]
 
     unknown = sorted(
-        set(_TEMPLATE_VAR_RE.findall(template)) - set(PATH_TEMPLATE_VARS)
+        {_canonical_var(v) for v in _TEMPLATE_VAR_RE.findall(template)}
+        - set(PATH_TEMPLATE_VARS)
     )
     if unknown:
         errors.append(
@@ -101,6 +111,21 @@ def path_template_errors(template: str) -> list[str]:
     return errors
 
 
+def template_uses_type_directory(template: str) -> bool:
+    """Whether a template places the type directory itself.
+
+    The settings route needs this: with separate_type_dirs also on, the prefix
+    would be added automatically AND by the template, giving
+    Audiobooks/Audiobooks/... — so the combination is refused rather than silently
+    de-duplicated. Silently doing something other than what the template says is
+    how the "Search Prowlarr" button came to create requests.
+    """
+    return any(
+        _canonical_var(v) == "type_directory"
+        for v in _TEMPLATE_VAR_RE.findall(template or "")
+    )
+
+
 def render_path_template(template: str, values: dict) -> list[str]:
     """Render a template into sanitised path components.
 
@@ -115,7 +140,7 @@ def render_path_template(template: str, values: dict) -> list[str]:
         if not raw.strip():
             continue
         rendered = _TEMPLATE_VAR_RE.sub(
-            lambda m: str(values.get(m.group(1)) or ""), raw
+            lambda m: str(values.get(_canonical_var(m.group(1))) or ""), raw
         )
         # A level that substituted to nothing must vanish, not become a directory
         # called "Unknown" (which is what _sanitise_path_component returns for an
@@ -168,6 +193,11 @@ def _build_dest_dir(settings: dict, book_type: str, values: dict) -> Path:
     prefix = general.get(
         "audiobook_prefix" if book_type == "audiobook" else "ebook_prefix"
     ) or ""
+
+    # Resolved here rather than in template_values: it comes from settings and the
+    # format, not from the book, and this is the function that has both. Empty
+    # when the prefix is unset, in which case the level drops out like any other.
+    values = {**values, "type_directory": prefix}
 
     template = general.get("organize_path_template") or DEFAULT_PATH_TEMPLATE
     if path_template_errors(template):

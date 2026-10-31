@@ -29,8 +29,10 @@ export const GENERAL_FIELDS: FieldSpec[] = [
 		label: 'Organize path template',
 		placeholder: '{author}/{title}',
 		hint:
-			'Folder layout below the output directory and type prefix. ' +
-			'Variables: {author} {title} {series} {series_position} {year} {narrator} {type}. ' +
+			'Folder layout below the output directory. Variables: {author} {title} {series} ' +
+			'{series_position} {year} {narrator} {type} {type_directory} (hyphens work too). ' +
+			'{type_directory} is the configured Audiobooks/Ebooks folder — use it instead of ' +
+			'"Separate directories by type", not as well, or the folder appears twice. ' +
 			'Literal folders are allowed, so "english/{author}/{title}" splits a library by ' +
 			'language. A level that resolves to nothing is skipped, so "{series}/{title}" ' +
 			'puts a standalone book straight under its title. Leave blank for {author}/{title}.'

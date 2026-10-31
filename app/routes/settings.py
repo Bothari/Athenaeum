@@ -81,14 +81,34 @@ async def put_settings_route(body: dict):
     # download lands is a finished file with nowhere to go, surfacing as a failed
     # request hours later (ath-b9k.4).
     general = body.get("general")
-    if isinstance(general, dict) and "organize_path_template" in general:
+    if isinstance(general, dict):
+        from ..services.organizer import (
+            path_template_errors,
+            template_uses_type_directory,
+        )
+
         template = general.get("organize_path_template")
         if template not in (None, ""):
-            from ..services.organizer import path_template_errors
-
             errors = path_template_errors(template)
             if errors:
                 raise HTTPException(status_code=400, detail=" ".join(errors))
+
+        # Cross-field, so it has to be judged on the FINAL state: save_settings
+        # deep-merges, so a PUT carrying only one of these two keys still changes
+        # whether the pair conflicts.
+        saved_general = (await get_settings()).get("general", {}) or {}
+        final = {**saved_general, **general}
+        if template_uses_type_directory(final.get("organize_path_template") or ""):
+            if final.get("separate_type_dirs", True):
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "Your path template uses {type_directory}, which places the "
+                        "audiobook/ebook folder itself. Turn off 'Separate "
+                        "directories by type' as well, or the folder would appear "
+                        "twice (Audiobooks/Audiobooks/...)."
+                    ),
+                )
 
     if "schedule" in body and isinstance(body["schedule"], dict):
         for field, expr in body["schedule"].items():
