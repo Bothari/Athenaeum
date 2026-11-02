@@ -287,6 +287,29 @@ async def startup():
         await db.commit()
     logger.info("Cleared stale task running flags")
 
+    # One-time path repairs (ath-fxx). The settings half is cheap and runs inline;
+    # the backfill stats the library over NFS — 26s for 2766 rows here, unbounded
+    # under load — so it runs in the background. Blocking startup with it would
+    # fail the 10s-start-period healthcheck and have autoheal restart the
+    # container mid-pass, forever.
+    from .services.path_backfill import (
+        backfill_organized_paths,
+        migrate_type_dirs_to_template,
+    )
+
+    try:
+        await migrate_type_dirs_to_template()
+    except Exception as e:
+        logger.error("settings path-template migration failed: %s", e, exc_info=True)
+
+    async def _backfill():
+        try:
+            await backfill_organized_paths()
+        except Exception as e:
+            logger.error("organized_path backfill failed: %s", e, exc_info=True)
+
+    asyncio.create_task(_backfill())
+
     # Re-queue any requests that were mid-organize when the container last stopped
     from .services.organizer import auto_organize, auto_organize_series_pack, compute_series_pack_mappings
     async with get_db() as db:

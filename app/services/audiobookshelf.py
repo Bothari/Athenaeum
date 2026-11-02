@@ -248,6 +248,26 @@ class AudiobookshelfService:
             resp.raise_for_status()
             return self._normalize_item(resp.json())
 
+    async def get_item_rel_path(self, item_id: str) -> str | None:
+        """The item's directory relative to its library root.
+
+        Deliberately not routed through get_item_by_id: that returns
+        _normalize_item's output, which is Athenaeum's own shape and does not
+        carry relPath. Reaching for it there silently yields None for every item,
+        which is how the organized_path backfill came to report hundreds of books
+        as unlocatable while ABS was answering perfectly.
+
+        relPath is the useful half of what ABS knows about location. Its absolute
+        `path` is in ABS's own mount namespace (/audiobooks/...), which does not
+        exist under that name here, and because that mount is a mergerfs union the
+        Audiobooks/Ebooks level is absent from it entirely — so ABS can tell you
+        the folder name but never which branch holds it.
+        """
+        async with httpx.AsyncClient(headers=self._headers(), timeout=15.0) as client:
+            resp = await client.get(f"{self.base_url}/api/items/{item_id}")
+            resp.raise_for_status()
+            return resp.json().get("relPath") or None
+
     async def list_all_items(self) -> list[dict]:
         """Fetch all library items as fully-normalised dicts.
 
