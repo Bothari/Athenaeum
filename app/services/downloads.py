@@ -48,6 +48,9 @@ async def create_download(
     request_id: str = None,
     series_id: str = None,
     type: str = None,
+    book_id: str = None,
+    grab_source: str = None,
+    relevance_score: int = None,
 ) -> str:
     """Record a grabbed release. Returns the new download id.
 
@@ -57,6 +60,14 @@ async def create_download(
 
     `release` is the raw Prowlarr result dict, so both its camelCase keys
     (infoUrl) and the flat ones the manual-grab body uses (info_url) are read.
+
+    book_id is stored alongside request_id because the row has to remain
+    meaningful after the request is deleted — the table carries no foreign keys
+    for exactly that reason. It is looked up from the request when not supplied.
+
+    grab_source ('auto' or 'manual') and relevance_score record WHY this release
+    was chosen, so a bad automatic grab can be traced back to the threshold that
+    allowed it rather than guessed at.
     """
     if (request_id is None) == (series_id is None):
         raise ValueError("pass exactly one of request_id or series_id")
@@ -65,21 +76,27 @@ async def create_download(
     dl_id = str(uuid.uuid4())
     now = _now()
 
+    if book_id is None and request_id is not None:
+        row = await (
+            await db.execute("SELECT book_id FROM requests WHERE id = ?", (request_id,))
+        ).fetchone()
+        book_id = row["book_id"] if row else None
+
     await db.execute(
         """INSERT OR IGNORE INTO downloads
-           (id, kind, request_id, series_id, type, title, indexer, guid,
+           (id, kind, request_id, book_id, series_id, type, title, indexer, guid,
             info_url, protocol, size, download_client, download_id,
-            status, grabbed_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'snatched', ?, ?)""",
+            status, grab_source, relevance_score, grabbed_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'snatched', ?, ?, ?, ?)""",
         (
-            dl_id, kind, request_id, series_id, type,
+            dl_id, kind, request_id, book_id, series_id, type,
             release.get("title"),
             release.get("indexer"),
             release.get("guid"),
             release.get("infoUrl") or release.get("info_url"),
             release.get("protocol"),
             release.get("size"),
-            download_client, download_id, now, now,
+            download_client, download_id, grab_source, relevance_score, now, now,
         ),
     )
     return dl_id

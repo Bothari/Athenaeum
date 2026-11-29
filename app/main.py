@@ -191,12 +191,22 @@ async def _download_monitor_tick():
                         except Exception as rm_err:
                             logger.warning("SABnzbd remove completed failed for %s: %s", row["download_id"], rm_err)
                 elif status == "failed":
+                    # Keep what the client said. Without this the only record was
+                    # 'failed', and finding out why meant querying the downloader
+                    # by hand before its history pruned the entry (ath-b9k.5).
+                    reason = info.get("reason")
                     await db.execute(
-                        "UPDATE downloads SET status='failed' WHERE id=?", (row["dl_id"],)
+                        "UPDATE downloads SET status='failed', failure_reason=?,"
+                        " updated_at=? WHERE id=?",
+                        (reason, now, row["dl_id"]),
                     )
                     await db.execute(
                         "UPDATE requests SET status='failed', updated_at=? WHERE id=?",
                         (now, row["request_id"]),
+                    )
+                    logger.info(
+                        "download failed for request %s: %s",
+                        row["request_id"], reason or "no reason given by the client",
                     )
                     await db.commit()
 
@@ -249,8 +259,9 @@ async def _download_monitor_tick():
                             logger.warning("SABnzbd remove completed failed for %s: %s", row["download_id"], rm_err)
                 elif status == "failed":
                     await db.execute(
-                        "UPDATE downloads SET status='failed', updated_at=? WHERE id=?",
-                        (now, row["id"]),
+                        "UPDATE downloads SET status='failed', failure_reason=?,"
+                        " updated_at=? WHERE id=?",
+                        (info.get("reason"), now, row["id"]),
                     )
                     await db.commit()
 
@@ -275,6 +286,29 @@ async def startup():
         await db.execute("UPDATE task_state SET running = 0 WHERE running = 1")
         await db.commit()
     logger.info("Cleared stale task running flags")
+
+    # One-time path repairs (ath-fxx). The settings half is cheap and runs inline;
+    # the backfill stats the library over NFS — 26s for 2766 rows here, unbounded
+    # under load — so it runs in the background. Blocking startup with it would
+    # fail the 10s-start-period healthcheck and have autoheal restart the
+    # container mid-pass, forever.
+    from .services.path_backfill import (
+        backfill_organized_paths,
+        migrate_type_dirs_to_template,
+    )
+
+    try:
+        await migrate_type_dirs_to_template()
+    except Exception as e:
+        logger.error("settings path-template migration failed: %s", e, exc_info=True)
+
+    async def _backfill():
+        try:
+            await backfill_organized_paths()
+        except Exception as e:
+            logger.error("organized_path backfill failed: %s", e, exc_info=True)
+
+    asyncio.create_task(_backfill())
 
     # Re-queue any requests that were mid-organize when the container last stopped
     from .services.organizer import auto_organize, auto_organize_series_pack, compute_series_pack_mappings

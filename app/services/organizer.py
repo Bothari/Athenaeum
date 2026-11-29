@@ -48,6 +48,114 @@ def _sanitise_path_component(s: str) -> str:
     return s or "Unknown"
 
 
+# The template variables, and the only ones. Offered because the data genuinely
+# exists at organize time — there is deliberately no {language}, which GH #8 asked
+# for, because nothing in the schema records a per-book language and a variable
+# that silently renders empty is worse than no variable. A literal covers that
+# use case: "english/{author}/{title}" is exactly the "static subfolder" the issue
+# offered as its own fallback.
+PATH_TEMPLATE_VARS = (
+    "author", "title", "series", "series_position", "year", "narrator", "type",
+    "type_directory",
+)
+
+DEFAULT_PATH_TEMPLATE = "{author}/{title}"
+
+# Hyphens are accepted and folded to underscores, so {type-directory} and
+# {type_directory} are the same variable. Underscore is the canonical spelling
+# (it matches {series_position}), but a hyphen is what most people reach for and
+# the alternative was rejecting it with "Unmatched {", which explains nothing.
+_TEMPLATE_VAR_RE = re.compile(r"\{([a-z][a-z_-]*)\}")
+
+
+def _canonical_var(name: str) -> str:
+    return name.replace("-", "_")
+
+
+def path_template_errors(template: str) -> list[str]:
+    """Why this template cannot be used, or an empty list.
+
+    Validated when settings are saved rather than when a download lands: a
+    template typo discovered at organize time means a finished download with
+    nowhere to go, reported as a failed request hours later.
+    """
+    errors = []
+    if not template or not template.strip():
+        return ["The path template cannot be empty."]
+
+    unknown = sorted(
+        {_canonical_var(v) for v in _TEMPLATE_VAR_RE.findall(template)}
+        - set(PATH_TEMPLATE_VARS)
+    )
+    if unknown:
+        errors.append(
+            f"Unknown variable(s): {', '.join('{' + u + '}' for u in unknown)}. "
+            f"Available: {', '.join('{' + v + '}' for v in PATH_TEMPLATE_VARS)}."
+        )
+
+    # A stray brace is almost always a typo for a variable, and would otherwise be
+    # written into a directory name verbatim.
+    leftover = re.sub(_TEMPLATE_VAR_RE, "", template)
+    if "{" in leftover or "}" in leftover:
+        errors.append("Unmatched { or } — every variable must be written {like_this}.")
+
+    if template.startswith("/") or re.match(r"^[A-Za-z]:", template):
+        errors.append("The template must be relative — it is appended to the output directory.")
+
+    if ".." in template.split("/"):
+        errors.append("'..' is not allowed: the template cannot point outside the output directory.")
+
+    if "\\" in template:
+        errors.append("Use / to separate directories, not a backslash.")
+
+    return errors
+
+
+def template_uses_type_directory(template: str) -> bool:
+    """Whether a template places the type directory itself.
+
+    The settings route needs this: with separate_type_dirs also on, the prefix
+    would be added automatically AND by the template, giving
+    Audiobooks/Audiobooks/... — so the combination is refused rather than silently
+    de-duplicated. Silently doing something other than what the template says is
+    how the "Search Prowlarr" button came to create requests.
+    """
+    return any(
+        _canonical_var(v) == "type_directory"
+        for v in _TEMPLATE_VAR_RE.findall(template or "")
+    )
+
+
+def render_path_template(template: str, values: dict) -> list[str]:
+    """Render a template into sanitised path components.
+
+    Components are sanitised individually and AFTER substitution, so a slash or a
+    '..' arriving inside a book title cannot invent a directory level or climb out
+    of the library. A component that renders empty is dropped rather than left as
+    an empty level — "{series}/{title}" on a standalone book is "{title}", not a
+    stray directory whose name is nothing.
+    """
+    out = []
+    for raw in template.split("/"):
+        if not raw.strip():
+            continue
+        rendered = _TEMPLATE_VAR_RE.sub(
+            lambda m: str(values.get(_canonical_var(m.group(1))) or ""), raw
+        )
+        # A level that substituted to nothing must vanish, not become a directory
+        # called "Unknown" (which is what _sanitise_path_component returns for an
+        # empty string, correct for a missing author but not here).
+        #
+        # "No content" means no letter or digit, not merely non-empty: the obvious
+        # check let "{series} - {series_position}" become a directory named "-" for
+        # a standalone book, because the separators survive when both variables are
+        # blank. Anything without an alphanumeric carries no information.
+        if not any(ch.isalnum() for ch in rendered):
+            continue
+        out.append(_sanitise_path_component(rendered))
+    return out
+
+
 def _natural_sort_key(path: Path) -> tuple:
     parts = re.split(r"(\d+)", path.stem.lower())
     return tuple(int(p) if p.isdigit() else p for p in parts)
@@ -67,20 +175,92 @@ def _is_multifile_audio(path: Path) -> bool:
     return len(_collect_audio_files(path)) >= 2
 
 
-def _build_dest_dir(settings: dict, book_type: str, author: str, title: str) -> Path:
-    output_dir = settings.get("general", {}).get("output_dir") or "/output"
-    separate = settings.get("general", {}).get("separate_type_dirs", True)
-    if book_type == "audiobook":
-        prefix = settings.get("general", {}).get("audiobook_prefix") or ""
-    else:
-        prefix = settings.get("general", {}).get("ebook_prefix") or ""
+def _build_dest_dir(settings: dict, book_type: str, values: dict) -> Path:
+    """output_dir / [type prefix] / <rendered template>.
+
+    The template governs only the part below the type prefix, so the default
+    "{author}/{title}" reproduces the previous hardcoded layout exactly and an
+    existing install sees no change. GH #8 wanted language subfolders; a literal
+    level does that — "english/{author}/{title}".
+
+    An invalid template falls back to the default rather than raising. Settings
+    validation is what rejects a bad template; by the time a download has landed,
+    refusing to file it is the worse failure.
+    """
+    general = settings.get("general", {})
+    output_dir = general.get("output_dir") or "/output"
+    separate = general.get("separate_type_dirs", True)
+    prefix = general.get(
+        "audiobook_prefix" if book_type == "audiobook" else "ebook_prefix"
+    ) or ""
+
+    # Resolved here rather than in template_values: it comes from settings and the
+    # format, not from the book, and this is the function that has both. Empty
+    # when the prefix is unset, in which case the level drops out like any other.
+    values = {**values, "type_directory": prefix}
+
+    template = general.get("organize_path_template") or DEFAULT_PATH_TEMPLATE
+    if path_template_errors(template):
+        logger.warning(
+            "organize_path_template %r is invalid, using %r — fix it in settings",
+            template, DEFAULT_PATH_TEMPLATE,
+        )
+        template = DEFAULT_PATH_TEMPLATE
 
     parts = [output_dir]
     if separate and prefix:
         parts.append(_sanitise_path_component(prefix))
-    parts.append(_sanitise_path_component(author))
-    parts.append(_sanitise_path_component(title))
+    rendered = render_path_template(template, values)
+    if not rendered:
+        # Every level resolved to nothing. Falling back keeps the book out of the
+        # library root, which would then be scanned as one enormous item.
+        logger.warning(
+            "organize_path_template %r rendered empty for %r — using the default",
+            template, values.get("title"),
+        )
+        rendered = render_path_template(DEFAULT_PATH_TEMPLATE, values)
+    parts += rendered
     return Path(*parts)
+
+
+async def template_values(db, book_id: str, book_type: str, narrator: str = "") -> dict:
+    """Everything a path template can refer to, for one book and format.
+
+    One function so the values used when organizing are the same ones used when
+    re-deriving the location later. They can still drift — a Hardcover title
+    rewrite changes {title} underneath us — which is why the organized path is
+    recorded rather than only derived.
+    """
+    row = await (
+        await db.execute(
+            """SELECT b.title, b.release_date,
+                      (SELECT a.name FROM authors a
+                        JOIN book_authors ba ON ba.author_id = a.id
+                        WHERE ba.book_id = b.id
+                        ORDER BY ba.author_position LIMIT 1) AS author,
+                      (SELECT s.name FROM series s
+                        JOIN book_series bs ON bs.series_id = s.id
+                        WHERE bs.book_id = b.id LIMIT 1) AS series,
+                      (SELECT bs.position FROM book_series bs
+                        WHERE bs.book_id = b.id LIMIT 1) AS series_position
+                 FROM books b WHERE b.id = ?""",
+            (book_id,),
+        )
+    ).fetchone()
+    if not row:
+        return {"type": book_type}
+
+    release = row["release_date"] or ""
+    return {
+        "author": row["author"] or "Unknown",
+        "title": row["title"] or "",
+        "series": row["series"] or "",
+        "series_position": row["series_position"] or "",
+        # Only a real 4-digit year; a malformed date must not put "unkn" in a path.
+        "year": release[:4] if len(release) >= 4 and release[:4].isdigit() else "",
+        "narrator": narrator or "",
+        "type": book_type,
+    }
 
 
 # Extensions that belong to each format, used to decide which files in an
@@ -110,6 +290,9 @@ async def resolve_format_files(settings: dict, db, book_id: str, book_type: str)
     those names here.
 
     Returns {"dir": str|None, "files": [{"path","size","kind"}], "derived": bool}.
+    `derived` is True when the location was guessed rather than read from
+    book_formats.organized_path, which is the case a caller must show the user
+    before acting on it.
     """
     row = await (
         await db.execute("SELECT title FROM books WHERE id = ?", (book_id,))
@@ -117,20 +300,37 @@ async def resolve_format_files(settings: dict, db, book_id: str, book_type: str)
     if not row:
         return {"dir": None, "files": [], "derived": False}
 
-    author_row = await (
+    # Where it was actually put, if we recorded it (migration 19). Preferred over
+    # re-deriving, which is only ever a guess: the title can be rewritten by
+    # Hardcover, and the path template can be changed by the user, either of which
+    # makes the derived location wrong while the files sit where they always were.
+    recorded = await (
         await db.execute(
-            """SELECT a.name FROM authors a
-               JOIN book_authors ba ON ba.author_id = a.id
-               WHERE ba.book_id = ? ORDER BY ba.author_position LIMIT 1""",
-            (book_id,),
+            """SELECT organized_path FROM book_formats
+                WHERE book_id = ? AND type = ? AND organized_path IS NOT NULL
+                ORDER BY updated_at DESC LIMIT 1""",
+            (book_id, book_type),
         )
     ).fetchone()
 
-    dest_dir = _build_dest_dir(
-        settings, book_type, (author_row["name"] if author_row else "Unknown"), row["title"]
-    )
+    derived = False
+    if recorded and recorded["organized_path"]:
+        dest_dir = Path(recorded["organized_path"])
+    else:
+        fmt_row = await (
+            await db.execute(
+                "SELECT narrator FROM book_formats WHERE book_id = ? AND type = ? LIMIT 1",
+                (book_id, book_type),
+            )
+        ).fetchone()
+        values = await template_values(
+            db, book_id, book_type, fmt_row["narrator"] if fmt_row else ""
+        )
+        dest_dir = _build_dest_dir(settings, book_type, values)
+        derived = True
+
     if not dest_dir.is_dir():
-        return {"dir": str(dest_dir), "files": [], "derived": True}
+        return {"dir": str(dest_dir), "files": [], "derived": derived}
 
     media_exts = _FORMAT_EXTS.get(book_type, set())
     files: list[dict] = []
@@ -146,7 +346,7 @@ async def resolve_format_files(settings: dict, db, book_id: str, book_type: str)
             kind = "other"
         files.append({"path": str(entry), "size": entry.stat().st_size, "kind": kind})
 
-    return {"dir": str(dest_dir), "files": files, "derived": True}
+    return {"dir": str(dest_dir), "files": files, "derived": derived}
 
 
 async def delete_format_files(settings: dict, db, book_id: str, book_type: str) -> dict:
@@ -192,6 +392,48 @@ async def delete_format_files(settings: dict, db, book_id: str, book_type: str) 
         book_id, book_type, len(removed), ", dir removed" if dir_removed else "",
     )
     return {"removed": removed, "failed": failed, "dir_removed": dir_removed, "dir": found["dir"]}
+
+
+def _preexisting_media(dest_dir: Path, book_type: str) -> set[Path]:
+    """The format's media files already sitting in the destination, before a new
+    download is placed there.
+
+    Snapshotting these up front is what makes replacing a book safe. The cleanup
+    used to run afterwards and match on "same extension as something I just
+    placed", which only replaces like with like: a .m4a replaced by a merged .m4b
+    left the .m4a sitting beside it, and ABS then read one item as two audiobooks.
+    Scoped to this format's media extensions, so a sidecar gets rewritten rather
+    than deleted and an unrecognised file is never touched.
+    """
+    if not dest_dir.is_dir():
+        return set()
+    exts = _FORMAT_EXTS.get(book_type, set())
+    return {
+        entry.resolve()
+        for entry in dest_dir.iterdir()
+        if entry.is_file() and entry.suffix.lower() in exts
+    }
+
+
+async def _remove_superseded(preexisting: set[Path], placed: set[Path]) -> list[str]:
+    """Delete the old files that the new download did not overwrite in place.
+
+    Called only after the new files are safely in the destination: deleting first
+    would mean a download that turns out to be unusable costs you the copy you
+    already had. Compared by resolved path so a new file written over an old one
+    at the same name is not then deleted as stale.
+    """
+    removed = []
+    for old in sorted(preexisting - placed):
+        try:
+            await asyncio.to_thread(old.unlink)
+            removed.append(str(old))
+            logger.info("auto_organize: removed superseded file %s", old)
+        except OSError as e:
+            # Not fatal. The new book is already in place; a leftover is a mess to
+            # clean up by hand, losing the new copy would be worse.
+            logger.warning("auto_organize: could not remove superseded %s: %s", old, e)
+    return removed
 
 
 def _dedup_dest(dest: Path) -> Path:
@@ -631,7 +873,12 @@ async def auto_organize(request_id: str):
             await set_request_status(db, request_id, "organizing", _now(), book_id=book_id)
             await db.commit()
 
-        dest_dir = _build_dest_dir(settings, book_type, author, title)
+        async with get_db() as db:
+            tmpl_values = await template_values(db, book_id, book_type, narrator)
+        dest_dir = _build_dest_dir(settings, book_type, tmpl_values)
+        # Taken before mkdir/placement so a replacement knows what was already
+        # here. Nothing is deleted until the new files have landed.
+        preexisting = _preexisting_media(dest_dir, book_type)
         dest_dir.mkdir(parents=True, exist_ok=True)
 
         organized_filenames: set[str] = set()
@@ -678,13 +925,6 @@ async def auto_organize(request_id: str):
                         await asyncio.to_thread(shutil.copy2, str(cover_file), str(dst))
                     else:
                         await asyncio.to_thread(shutil.move, str(cover_file), str(dst))
-            # Remove stale files with the same extension as newly placed files.
-            # Different extensions are left alone (e.g. a pdf alongside an epub).
-            placed_exts = {Path(f).suffix.lower() for f in organized_filenames}
-            for old in dest_dir.iterdir():
-                if old.is_file() and old.suffix.lower() in placed_exts and old.name not in organized_filenames:
-                    await asyncio.to_thread(old.unlink)
-                    logger.info("auto_organize: removed replaced file %s", old)
         elif src.is_file():
             ext = src.suffix.lower()
             fname = f"{safe_title} - {safe_author}{ext}"
@@ -695,11 +935,6 @@ async def auto_organize(request_id: str):
                     await asyncio.to_thread(shutil.copy2, str(src), str(dest_file))
                 else:
                     await asyncio.to_thread(shutil.move, str(src), str(dest_file))
-            # Remove stale files with the same extension.
-            for old in dest_dir.iterdir():
-                if old.is_file() and old.suffix.lower() == ext and old.name != fname:
-                    await asyncio.to_thread(old.unlink)
-                    logger.info("auto_organize: removed replaced file %s", old)
         else:
             # Source is gone — check if a previous organize attempt already moved files to dest.
             # This happens when the move succeeded but the ABS poll timed out and marked failed.
@@ -720,6 +955,14 @@ async def auto_organize(request_id: str):
                     await set_request_status(db, request_id, "failed", _now(), book_id=book_id, extra={"reason": "source path missing"})
                     await db.commit()
                 return
+
+        # Now that the new files are in place, retire whatever they replaced. In the
+        # resume branch above the existing files ARE the new ones, so they appear in
+        # both sets and nothing is removed — correct by construction rather than by
+        # a special case.
+        await _remove_superseded(
+            preexisting, {(dest_dir / name).resolve() for name in organized_filenames}
+        )
 
         # Update merge_jobs.organized_path if present
         async with get_db() as db:
@@ -810,14 +1053,20 @@ async def auto_organize(request_id: str):
                 abs_url = f"{abs_svc.public_url}/item/{matched_abs_id}"
                 await db.execute(
                     """INSERT INTO book_formats
-                           (id, book_id, type, narrator, abs_id, abs_url, fulfilled_by_request_id, created_at, updated_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                           (id, book_id, type, narrator, abs_id, abs_url,
+                            fulfilled_by_request_id, organized_path,
+                            created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                        ON CONFLICT(book_id, type) DO UPDATE SET
                            abs_id   = excluded.abs_id,
                            abs_url  = excluded.abs_url,
+                           -- Where the files actually went, so delete and replace
+                           -- keep working after a title rewrite or a template
+                           -- change (ath-b9k.4).
+                           organized_path = excluded.organized_path,
                            updated_at = excluded.updated_at""",
                     (str(uuid.uuid4()), book_id, book_type, narrator,
-                     matched_abs_id, abs_url, request_id, now, now),
+                     matched_abs_id, abs_url, request_id, str(dest_dir), now, now),
                 )
                 # Delete merge_jobs row once in library
                 await db.execute("DELETE FROM merge_jobs WHERE request_id=?", (request_id,))
@@ -1155,7 +1404,9 @@ async def auto_organize_series_pack(series_dl_id: str):
             author = book_row["author"] or "Unknown"
             narrator = req_row["narrator"] if req_row else ""
 
-            dest_dir = _build_dest_dir(settings, pack_type, author, title)
+            async with get_db() as _vdb:
+                pack_values = await template_values(_vdb, book_id, pack_type, narrator or "")
+            dest_dir = _build_dest_dir(settings, pack_type, pack_values)
             dest_dir.mkdir(parents=True, exist_ok=True)
 
             fname = f"{_sanitise_path_component(title)} - {_sanitise_path_component(author)}{media_file.suffix.lower()}"
@@ -1241,23 +1492,28 @@ async def auto_organize_series_pack(series_dl_id: str):
                         await db.execute(
                             """INSERT INTO book_formats
                                    (id, book_id, type, narrator, abs_id, abs_url,
-                                    fulfilled_by_request_id, created_at, updated_at)
-                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                    fulfilled_by_request_id, organized_path,
+                                    created_at, updated_at)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                                ON CONFLICT(book_id, type) DO UPDATE SET
                                    abs_id=excluded.abs_id, abs_url=excluded.abs_url,
+                                   organized_path=excluded.organized_path,
                                    fulfilled_by_request_id=COALESCE(excluded.fulfilled_by_request_id, fulfilled_by_request_id),
                                    updated_at=excluded.updated_at""",
                             (str(uuid.uuid4()), book_id, pack_type, narrator,
-                             matched_abs_id, abs_url, fulfilled_req_id, now, now),
+                             matched_abs_id, abs_url, fulfilled_req_id,
+                             str(dest_dir), now, now),
                         )
                     else:
                         await db.execute(
                             """INSERT INTO book_formats
                                    (id, book_id, type, narrator, abs_id, abs_url,
-                                    fulfilled_by_request_id, created_at, updated_at)
-                               VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, ?)
+                                    fulfilled_by_request_id, organized_path,
+                                    created_at, updated_at)
+                               VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?)
                                ON CONFLICT(book_id, type) DO NOTHING""",
-                            (str(uuid.uuid4()), book_id, pack_type, narrator, fulfilled_req_id, now, now),
+                            (str(uuid.uuid4()), book_id, pack_type, narrator,
+                             fulfilled_req_id, str(dest_dir), now, now),
                         )
                     if req_row:
                         await set_request_status(db, req_row["id"], "in_library", now, book_id=book_id, extra={"abs_id": matched_abs_id} if matched_abs_id else {})
@@ -1278,10 +1534,12 @@ async def auto_organize_series_pack(series_dl_id: str):
                     await db.execute(
                         """INSERT INTO book_formats
                                (id, book_id, type, narrator, abs_id, abs_url,
-                                fulfilled_by_request_id, created_at, updated_at)
-                           VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, ?)
+                                fulfilled_by_request_id, organized_path,
+                                created_at, updated_at)
+                           VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?)
                            ON CONFLICT(book_id, type) DO NOTHING""",
-                        (str(uuid.uuid4()), book_id, pack_type, narrator, fulfilled_req_id, now, now),
+                        (str(uuid.uuid4()), book_id, pack_type, narrator,
+                         fulfilled_req_id, str(dest_dir), now, now),
                     )
                     if req_row:
                         await set_request_status(db, req_row["id"], "in_library", now, book_id=book_id)

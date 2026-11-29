@@ -6,7 +6,13 @@
 	import ConfirmButton from '../ConfirmButton.svelte';
 	import DataTable from '../DataTable.svelte';
 	import Icon from '../Icon.svelte';
-	import { cancelRequest, listRequests, organizeRequest, retryFailed } from '$lib/api/requests';
+	import {
+		cancelRequest,
+		listRequests,
+		organizeRequest,
+		retryFailed,
+		retrySearch
+	} from '$lib/api/requests';
 	import { formatDate } from '$lib/format';
 	import { isUnreleased, releaseBadge } from '$lib/release';
 	import { toasts } from '$lib/stores/toast.svelte';
@@ -39,6 +45,7 @@
 	const hideUnreleased = $derived(page.url.searchParams.get('hide_unreleased') === '1');
 
 	let retrying = $state(false);
+	let researching = $state(false);
 	/** Bumped to force DataTable to remount and refetch after a mutation. */
 	let reloadKey = $state(0);
 
@@ -62,10 +69,10 @@
 	async function retryOne(r: RequestListItem) {
 		try {
 			await organizeRequest(r.id);
-			toasts.success('Retrying…');
+			toasts.success('Re-organizing…');
 			reloadKey++;
 		} catch {
-			toasts.error('Retry failed.');
+			toasts.error('Could not re-organize.');
 		}
 	}
 
@@ -79,16 +86,38 @@
 		}
 	}
 
-	async function retryAll() {
+	/* Two different failures wear the same 'failed' badge: the download never
+	 * landed, or it landed and organizing it broke. Re-organizing the first does
+	 * nothing and searching again for the second re-downloads a file we already
+	 * have, so the two actions stay separate rather than guessing.
+	 */
+	async function reorganizeAll() {
 		retrying = true;
 		try {
 			const res = await retryFailed();
-			toasts.success(`Retrying ${res.count} failed request${res.count === 1 ? '' : 's'}…`);
+			toasts.success(`Re-organizing ${res.count} failed request${res.count === 1 ? '' : 's'}…`);
 			reloadKey++;
 		} catch {
-			toasts.error('Failed to retry.');
+			toasts.error('Failed to re-organize.');
 		} finally {
 			retrying = false;
+		}
+	}
+
+	async function searchAgainAll() {
+		researching = true;
+		try {
+			const res = await retrySearch();
+			toasts.success(
+				res.count
+					? `Searching again for ${res.count} request${res.count === 1 ? '' : 's'}…`
+					: 'No failed downloads to search for.'
+			);
+			reloadKey++;
+		} catch {
+			toasts.error('Failed to start a new search.');
+		} finally {
+			researching = false;
 		}
 	}
 </script>
@@ -124,8 +153,23 @@
 			</label>
 
 			{#if !status || status === 'failed'}
-				<button type="button" class="retry-all" onclick={retryAll} disabled={retrying}>
-					{retrying ? 'Retrying…' : 'Retry all failed'}
+				<button
+					type="button"
+					class="retry-all"
+					onclick={reorganizeAll}
+					disabled={retrying}
+					title="Re-run the filing step for failed requests whose file already arrived"
+				>
+					{retrying ? 'Re-organizing…' : 'Re-organize all failed'}
+				</button>
+				<button
+					type="button"
+					class="retry-all"
+					onclick={searchAgainAll}
+					disabled={researching}
+					title="Search the indexers again for failed requests whose download never landed"
+				>
+					{researching ? 'Searching…' : 'Search again'}
 				</button>
 			{/if}
 		{/snippet}
@@ -149,7 +193,7 @@
 			<td class="dim hide-mobile">{formatDate(r.created_at)}</td>
 			<td class="actions">
 				{#if r.status === 'failed'}
-					<button type="button" class="link" onclick={() => retryOne(r)}>Retry</button>
+					<button type="button" class="link" onclick={() => retryOne(r)}>Re-organize</button>
 				{/if}
 				<ConfirmButton danger onconfirm={() => remove(r)}>Delete</ConfirmButton>
 			</td>
@@ -158,13 +202,6 @@
 {/key}
 
 <style>
-	select {
-		padding: 0.35rem 0.5rem;
-		background: var(--bg);
-		color: var(--text);
-		border: 1px solid var(--border);
-		border-radius: var(--radius);
-	}
 
 	.toggle {
 		display: flex;

@@ -8,7 +8,8 @@
 		cancelRequest,
 		createRequest,
 		organizeRequest,
-		searchIndexers
+		searchIndexers,
+		searchIndexersForBook
 	} from '$lib/api/requests';
 	import { auth } from '$lib/stores/auth.svelte';
 	import { toasts } from '$lib/stores/toast.svelte';
@@ -36,6 +37,7 @@
 	let busy = $state(false);
 	let searching = $state(false);
 	let results = $state<IndexerResult[] | null>(null);
+	let minRelevance = $state<number | undefined>(undefined);
 	let searchError = $state('');
 	let activeRequestId = $state<string | null>(null);
 	let narratorInput = $state('');
@@ -69,6 +71,7 @@
 			if (data.error) searchError = data.error;
 			else {
 				results = data.results ?? [];
+				minRelevance = data.min_relevance;
 				activeRequestId = requestId;
 			}
 		} catch (err) {
@@ -78,11 +81,39 @@
 		}
 	}
 
-	/** For a held format: creates a replacement request, then searches against it. */
+	/** For a held format: searches WITHOUT creating anything.
+	 *
+	 * This used to create a replacement request first, because searching was only
+	 * possible against a request. The button says "Search Prowlarr", so that was a
+	 * side effect nobody asked for — and since an admin's request lands as
+	 * 'requested' rather than 'pending', auto-search would then grab a replacement
+	 * unattended on its next run. Hit on Good Omens on 2026-10-29: a look at the
+	 * options queued a download of a book already in the library.
+	 *
+	 * The request is created by ensureReplacementRequest below, if and when a
+	 * release is actually chosen.
+	 */
 	async function searchReplacement() {
 		searching = true;
 		searchError = '';
 		results = null;
+		activeRequestId = null;
+		try {
+			const data = await searchIndexersForBook(bookId, type);
+			if (data.error) searchError = data.error;
+			else {
+				results = data.results ?? [];
+				minRelevance = data.min_relevance;
+			}
+		} catch (err) {
+			searchError = `Search failed: ${err instanceof Error ? err.message : String(err)}`;
+		} finally {
+			searching = false;
+		}
+	}
+
+	/** Creates the replacement request at the moment a release is grabbed. */
+	async function ensureReplacementRequest(): Promise<string | null> {
 		try {
 			const created = await createRequest({
 				book_id: bookId,
@@ -90,15 +121,11 @@
 				narrator: isAudio ? narratorInput.trim() || null : null,
 				replace: true
 			});
-			if (created.skipped) {
-				searchError = 'Could not create replacement request.';
-				return;
-			}
-			await runSearch(created.id);
-		} catch (err) {
-			searchError = `Search failed: ${err instanceof Error ? err.message : String(err)}`;
-		} finally {
-			searching = false;
+			if (created.skipped) return null;
+			activeRequestId = created.id;
+			return created.id;
+		} catch {
+			return null;
 		}
 	}
 
@@ -211,9 +238,17 @@
 				<p class="dim">{searchError}</p>
 			{/if}
 
-			{#if results && activeRequestId}
+			{#if results}
 				<div class="results">
-					<ProwlarrResults {results} requestId={activeRequestId} onsuccess={onrefresh} />
+					<!-- Exactly one of these is supplied: an existing request to grab
+					     into, or a factory that creates one only if the user grabs. -->
+					<ProwlarrResults
+						{results}
+						{minRelevance}
+						requestId={activeRequestId ?? undefined}
+						ensureRequestId={activeRequestId ? undefined : ensureReplacementRequest}
+						onsuccess={onrefresh}
+					/>
 				</div>
 			{/if}
 

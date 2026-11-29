@@ -358,7 +358,14 @@ async def delete_request(request_id: str, auth: dict = Depends(require_auth)):
 
 @router.post("/requests/retry-failed")
 async def retry_failed_requests(auth: dict = Depends(require_admin)):
-    """Trigger an ABS library scan then re-run the organize pipeline for every failed request."""
+    """Scan the ABS library, then re-run ORGANIZE for every failed request.
+
+    This is the right tool when the file arrived and filing it failed. It is the
+    wrong one when the download itself failed, because there is nothing on disk to
+    organize — it then logs "no download_path" and leaves the request failed,
+    which reads as the retry being broken. POST /requests/retry-search is the
+    counterpart for that case (ath-b9k.5).
+    """
     import asyncio as _asyncio
     from ..services.organizer import auto_organize
 
@@ -534,6 +541,40 @@ async def get_request_downloads(request_id: str):
     ]
 
 
+@router.post("/requests/retry-search")
+async def retry_failed_searches(auth: dict = Depends(require_admin)):
+    """Search again for requests whose DOWNLOAD failed, and grab if something fits.
+
+    Distinct from retry-failed, which re-organizes. A request is only eligible
+    here when its most recent download failed: if the file landed and organizing
+    broke, the request is also 'failed' but searching again would fetch something
+    already on disk.
+
+    auto_search_request skips any release whose guid already failed for this
+    request, so this cannot simply re-snatch the broken one.
+    """
+    import asyncio as _asyncio
+
+    from ..services.auto_search import auto_search_request
+
+    async with get_db() as db:
+        rows = await (
+            await db.execute(
+                """SELECT r.id FROM requests r
+                    WHERE r.status = 'failed'
+                      AND (SELECT d.status FROM downloads d
+                            WHERE d.request_id = r.id
+                            ORDER BY d.grabbed_at DESC LIMIT 1) = 'failed'"""
+            )
+        ).fetchall()
+
+    ids = [r["id"] for r in rows]
+    for rid in ids:
+        _asyncio.create_task(auto_search_request(rid))
+    logger.info("retry-search: re-searching %d request(s) whose download failed", len(ids))
+    return {"ok": True, "count": len(ids)}
+
+
 @router.post("/requests/{request_id}/search-indexers")
 async def search_indexers(request_id: str):
     """Search Prowlarr for releases matching this request."""
@@ -551,35 +592,92 @@ async def search_indexers(request_id: str):
     if not row:
         raise HTTPException(status_code=404, detail="Request not found")
 
+    return await _search_releases(
+        row["type"], row["title"], row["author"] or "", request_id=request_id
+    )
+
+
+@router.post("/books/{book_id}/search-indexers")
+async def search_indexers_for_book(
+    book_id: str,
+    type: str = Query(..., pattern="^(audiobook|ebook)$"),
+    auth: dict = Depends(require_admin),
+):
+    """Search Prowlarr for a book, without creating a request for it.
+
+    Looking at what is available is not the same act as asking for it. The book
+    detail page had no way to express that: searching went through
+    /requests/{id}/search-indexers, so to search a format you already held the UI
+    created a replacement request first and searched against that. A button
+    labelled "Search Prowlarr" therefore enlisted the book in automated
+    downloading, and auto-search would grab something unattended on its next run.
+    Observed on Good Omens, 2026-10-29.
+
+    The request is now created at grab time, by the endpoint that actually takes a
+    release.
+    """
+    async with get_db() as db:
+        row = await (
+            await db.execute(
+                """SELECT b.title,
+                          (SELECT a.name FROM authors a JOIN book_authors ba ON ba.author_id = a.id
+                           WHERE ba.book_id = b.id ORDER BY ba.author_position LIMIT 1) as author
+                   FROM books b WHERE b.id = ?""",
+                (book_id,),
+            )
+        ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Book not found")
+
+    return await _search_releases(type, row["title"], row["author"] or "")
+
+
+async def _search_releases(
+    book_type: str, title: str, author: str, request_id: str | None = None
+) -> dict:
+    """Shared body of both search endpoints.
+
+    request_id only decides whether the search is recorded against a request; it
+    never affects what is searched for or how results are judged, so the two
+    endpoints cannot return different verdicts for the same book.
+    """
     settings = await get_settings()
     prowlarr_settings = settings.get("prowlarr", {})
     if not prowlarr_settings.get("url") or not prowlarr_settings.get("api_key"):
         return {"results": [], "error": "Prowlarr not configured"}
 
     from ..services.download_clients import prowlarr_search, build_prowlarr_query, _score_result
-    from ..services.auto_search import rank_results
+    from ..services.auto_search import DEFAULT_MIN_RELEVANCE, rank_results, rejection_reason
 
-    query = build_prowlarr_query(row["title"], row["author"] or "")
+    query = build_prowlarr_query(title, author)
     general = settings.get("general", {})
-    fmt_key = "allowed_audiobook_formats" if row["type"] == "audiobook" else "allowed_ebook_formats"
+    fmt_key = "allowed_audiobook_formats" if book_type == "audiobook" else "allowed_ebook_formats"
     allowed_formats = general.get(fmt_key) or []
     auto_cfg = settings.get("auto_search", {})
     ranking = auto_cfg.get("ranking") or []
+    min_seeders = int(auto_cfg.get("min_seeders", 1))
+    min_relevance = int(auto_cfg.get("min_relevance") or DEFAULT_MIN_RELEVANCE)
 
     try:
         raw_results = await prowlarr_search(
             prowlarr_settings, query,
-            book_type=row["type"],
-            title=row["title"], author=row["author"] or "",
+            book_type=book_type,
+            title=title, author=author,
             allowed_formats=allowed_formats,
         )
     except Exception as e:
         logger.warning("Prowlarr search failed: %s", e)
         return {"results": [], "error": str(e)}
 
-    # Apply ranking for sort order only — no hard filters, since the user picks from
-    # this list and should see everything, series packs included.
-    ranked = rank_results(raw_results, ranking, allowed_formats, min_seeders=0, filter_series_packs=False)
+    # Ranking for sort order only. The comment here used to claim there were no hard
+    # filters, but rank_results applies them unless told otherwise, so a release in a
+    # format you do not allow was being dropped silently — the one case where the
+    # list was not showing you your options. Everything is listed now, annotated
+    # with why auto-search would refuse it (ath-b9k.3).
+    ranked = rank_results(
+        raw_results, ranking, allowed_formats,
+        min_seeders=0, filter_series_packs=False, apply_filters=False,
+    )
 
     # Relevance decides the order the user reads; the ranking stack decides quality
     # order within one relevance band. Sorting the already-ranked list is stable, so
@@ -588,13 +686,21 @@ async def search_indexers(request_id: str):
     # Pines 1-3 pack first. That is the same fault auto-search had, where it was
     # worse because nothing was shown at all.
     scored = [
-        (_score_result(r.get("title", ""), row["title"], row["author"] or ""), r)
+        (_score_result(r.get("title", ""), title, author), r)
         for r in ranked
     ]
     scored.sort(key=lambda pair: pair[0], reverse=True)
 
-    results = [
-        {
+    # Every release is listed, including ones auto-search would never take, because
+    # the user picking by hand is entitled to override the filters. But they need to
+    # know WHICH ones those are and why — otherwise the obvious question ("this looks
+    # fine, why didn't it get grabbed?") has no answer on screen. rejection_reason is
+    # the same function auto-search filters with, so the explanation cannot drift
+    # from the behaviour (ath-b9k.3).
+    results = []
+    for score, r in scored:
+        why = rejection_reason(r, allowed_formats, min_seeders)
+        results.append({
             "protocol": r.get("protocol"),
             "title": r.get("title"),
             "indexer": r.get("indexer"),
@@ -606,13 +712,24 @@ async def search_indexers(request_id: str):
             "leechers": r.get("leechers"),
             "age": r.get("age"),
             "score": score,
-        }
-        for score, r in scored
-    ]
-    async with get_db() as db:
-        await log_request_event(db, request_id, "searched", {"query": query, "results": len(results)})
-        await db.commit()
-    return {"results": results}
+            "rejected_because": why,
+            # Two separate gates, and conflating them is what made the old 60/40
+            # colouring misleading: a release can score 95 and still be unusable.
+            "would_auto_grab": why is None and score >= min_relevance,
+        })
+
+    if request_id:
+        async with get_db() as db:
+            await log_request_event(db, request_id, "searched",
+                                    {"query": query, "results": len(results)})
+            await db.commit()
+    return {
+        "results": results,
+        # So the UI stops hardcoding the thresholds it colours by.
+        "min_relevance": min_relevance,
+        "min_seeders": min_seeders,
+        "allowed_formats": allowed_formats,
+    }
 
 
 @router.post("/requests/search-all")
@@ -737,6 +854,7 @@ async def trigger_download(request_id: str, body: DownloadBody):
         dl_id = await create_download(
             db, release=body.model_dump(), download_client=client_name,
             download_id=download_id, request_id=request_id,
+            grab_source="manual",
         )
         await log_request_event(db, request_id, "grabbed", {
             "title": body.title, "indexer": body.indexer,

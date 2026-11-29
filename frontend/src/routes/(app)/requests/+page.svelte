@@ -4,6 +4,7 @@
 	import ManualRequestDialog from '$lib/components/ManualRequestDialog.svelte';
 	import PageHeader from '$lib/components/PageHeader.svelte';
 	import DownloadsTab from '$lib/components/queue/DownloadsTab.svelte';
+	import HistoryTab from '$lib/components/queue/HistoryTab.svelte';
 	import PendingTab from '$lib/components/queue/PendingTab.svelte';
 	import RequestsTab from '$lib/components/queue/RequestsTab.svelte';
 	import SearchAllTab from '$lib/components/queue/SearchAllTab.svelte';
@@ -12,6 +13,7 @@
 	const TABS = [
 		{ key: 'requests', label: 'Requests' },
 		{ key: 'downloads', label: 'Downloads' },
+		{ key: 'history', label: 'History' },
 		{ key: 'pending', label: 'Pending' },
 		{ key: 'search', label: 'Search' }
 	] as const;
@@ -62,6 +64,8 @@
 	<RequestsTab />
 {:else if tab === 'downloads'}
 	<DownloadsTab />
+{:else if tab === 'history'}
+	<HistoryTab />
 {:else if tab === 'pending'}
 	<PendingTab />
 {:else}

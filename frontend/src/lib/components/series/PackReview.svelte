@@ -190,10 +190,6 @@
 		min-width: 120px;
 		max-width: 340px;
 		padding: 0.2rem 0.4rem;
-		background: var(--bg);
-		color: var(--text);
-		border: 1px solid var(--border);
-		border-radius: var(--radius);
 	}
 
 	.score {

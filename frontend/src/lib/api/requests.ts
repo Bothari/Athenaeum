@@ -31,6 +31,21 @@ export function organizeRequest(id: string): Promise<unknown> {
 	return request<unknown>(`/requests/${id}/organize`, { method: 'POST' });
 }
 
+/** Searches for a book WITHOUT creating a request for it.
+ *
+ *  Use this whenever the user is only looking. searchIndexers is bound to a
+ *  request, which is why the replacement flow used to create one just to be able
+ *  to search — and that quietly handed the book to auto-search. */
+export function searchIndexersForBook(
+	bookId: string,
+	type: FormatType
+): Promise<SearchIndexersResult> {
+	return request<SearchIndexersResult>(
+		`/books/${bookId}/search-indexers?type=${type}`,
+		{ method: 'POST' }
+	);
+}
+
 export function searchIndexers(id: string): Promise<SearchIndexersResult> {
 	return request<SearchIndexersResult>(`/requests/${id}/search-indexers`, { method: 'POST' });
 }
@@ -86,8 +101,17 @@ export function rejectBook(bookId: string): Promise<unknown> {
 	return request<unknown>(`/requests/book/${bookId}/reject`, { method: 'POST' });
 }
 
+/** Re-runs the ORGANIZE step for every failed request. Right when the file
+ *  arrived and filing it failed; a no-op when the download itself failed, since
+ *  there is nothing on disk yet — that is what retrySearch is for. */
 export function retryFailed(): Promise<{ count: number }> {
 	return request<{ count: number }>('/requests/retry-failed', { method: 'POST' });
+}
+
+/** Searches the indexers again for requests whose download failed. Only those:
+ *  a request that failed while organizing already has its file. */
+export function retrySearch(): Promise<{ count: number }> {
+	return request<{ count: number }>('/requests/retry-search', { method: 'POST' });
 }
 
 export interface ManualRequestBody {

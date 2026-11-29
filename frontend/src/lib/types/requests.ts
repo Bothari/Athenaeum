@@ -15,16 +15,31 @@ export interface IndexerResult {
 	seeders?: number | null;
 	/** Age in days. */
 	age?: number | null;
-	/** Percentage; >=60 would auto-download. */
+	/** Relevance percentage: how well the release name matches the book asked for.
+	 *  On its own it does NOT decide whether auto-search would take the release —
+	 *  see would_auto_grab. */
 	score?: number | null;
 	info_url?: string | null;
 	download_url?: string | null;
 	guid?: string | null;
+	/** Why auto-search would refuse this release, phrased for a person, or null if
+	 *  nothing disqualifies it. Comes from the same function auto-search filters
+	 *  with, so it cannot disagree with the behaviour. */
+	rejected_because?: string | null;
+	/** True only when nothing disqualifies the release AND it clears the relevance
+	 *  threshold. A release can score 95 and still be unusable (a series pack, a
+	 *  disallowed format), which is what the old score-only colouring got wrong. */
+	would_auto_grab?: boolean;
 }
 
 export interface SearchIndexersResult {
 	results?: IndexerResult[];
 	error?: string | null;
+	/** The thresholds in force, so the UI explains the real settings rather than
+	 *  hardcoded guesses at them. */
+	min_relevance?: number;
+	min_seeders?: number;
+	allowed_formats?: string[];
 }
 
 /** GET /api/requests */

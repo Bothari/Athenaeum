@@ -104,6 +104,30 @@ textarea {
 	font-size: 16px;
 }
 
+/* Base appearance for a dropdown.
+ *
+ * These four declarations had been copy-pasted into five components, and the two
+ * surfaces added in ath-b9k.3 simply forgot them, so their dropdowns rendered as
+ * raw browser defaults next to styled ones. Appearance belongs here; a component
+ * overrides only its own layout (width, flex, margin) and its padding when it
+ * wants a visually smaller control.
+ *
+ * font-size is deliberately absent: the rule above pins it at 16px and nothing
+ * here may undercut it. Shrink with padding instead.
+ *
+ * max-width keeps a long option label from pushing the page wider than the
+ * viewport on a phone, which is not recoverable once it happens — the body gets a
+ * horizontal scrollbar and every other element is already laid out.
+ */
+select {
+	max-width: 100%;
+	padding: 0.35rem 0.5rem;
+	background: var(--bg);
+	color: var(--text);
+	border: 1px solid var(--border);
+	border-radius: var(--radius);
+}
+
 /* Kills the 300ms double-tap-to-zoom delay on tappable controls. */
 button,
 [role='button'],

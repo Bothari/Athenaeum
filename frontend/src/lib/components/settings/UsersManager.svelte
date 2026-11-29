@@ -311,10 +311,6 @@
 		max-width: 420px;
 		padding: 0.4rem 0.6rem;
 		margin-bottom: 0.75rem;
-		background: var(--bg);
-		color: var(--text);
-		border: 1px solid var(--border);
-		border-radius: var(--radius);
 	}
 
 	input:focus,

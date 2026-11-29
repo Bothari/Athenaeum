@@ -28,6 +28,7 @@
 	let results = $state<Record<string, IndexerResult[] | null>>({});
 	let errors = $state<Record<string, string>>({});
 	let searching = $state<string | null>(null);
+	let minRelevance = $state<number | undefined>(undefined);
 
 	async function load() {
 		loaded = false;
@@ -78,7 +79,11 @@
 				try {
 					const data = await searchIndexers(r.id);
 					if (data.error) errors = { ...errors, [r.id]: data.error };
-					else results = { ...results, [r.id]: data.results ?? [] };
+					else {
+						results = { ...results, [r.id]: data.results ?? [] };
+						// Settings are global, so the last answer is as good as the first.
+						if (data.min_relevance != null) minRelevance = data.min_relevance;
+					}
 				} catch (err) {
 					errors = { ...errors, [r.id]: err instanceof Error ? err.message : String(err) };
 				}
@@ -120,7 +125,7 @@
 						{:else if errors[r.id]}
 							<p class="err">{errors[r.id]}</p>
 						{:else if results[r.id]}
-							<ProwlarrResults results={results[r.id]!} requestId={r.id} />
+							<ProwlarrResults results={results[r.id]!} {minRelevance} requestId={r.id} />
 						{:else}
 							<span class="idle">Not searched yet</span>
 						{/if}

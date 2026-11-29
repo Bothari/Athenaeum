@@ -1,48 +1,92 @@
 <script lang="ts">
-	import Icon from './Icon.svelte';
+	import ReleaseRow from './ReleaseRow.svelte';
 	import { downloadResult } from '$lib/api/requests';
-	import { formatBytes } from '$lib/format';
-	import { auth } from '$lib/stores/auth.svelte';
 	import { toasts } from '$lib/stores/toast.svelte';
 	import type { IndexerResult } from '$lib/types/requests';
 
 	interface Props {
 		results: IndexerResult[];
-		requestId: string;
+		/** The request to grab against, when one already exists. */
+		requestId?: string;
+		/** Supplied instead of requestId when the request does not exist yet — a
+		 *  replacement for a format already held. Called only when the user actually
+		 *  grabs something, so merely looking at the list creates nothing. Returns
+		 *  null if the request could not be created. */
+		ensureRequestId?: () => Promise<string | null>;
+		/** The relevance threshold the backend is using, for honest explanations. */
+		minRelevance?: number;
 		onsuccess?: () => void;
 	}
 
-	let { results, requestId, onsuccess }: Props = $props();
+	let { results, requestId, ensureRequestId, minRelevance, onsuccess }: Props = $props();
 
-	let grabbing = $state<number | null>(null);
-	let grabbed = $state<Set<number>>(new Set());
+	const SORTS = [
+		{ key: 'relevance', label: 'Best match' },
+		{ key: 'size', label: 'Largest' },
+		{ key: 'seeders', label: 'Most seeders' },
+		{ key: 'age', label: 'Newest' }
+	] as const;
+
+	type SortKey = (typeof SORTS)[number]['key'];
 
 	const FORMAT_RE = /\b(mp3|m4b|m4a|flac|opus|ogg|aac|epub|mobi|azw3?|pdf)\b/i;
 
-	function formatTag(title?: string | null): string {
-		return title?.match(FORMAT_RE)?.[1].toUpperCase() ?? '';
+	function formatOf(r: IndexerResult): string {
+		return r.title?.match(FORMAT_RE)?.[1].toUpperCase() ?? '';
 	}
 
-	/** v1's thresholds: >=60 would auto-download, >=40 borderline. */
-	function scoreTone(score?: number | null): string {
-		if (score == null) return '';
-		if (score >= 60) return 'good';
-		if (score >= 40) return 'mid';
-		return 'bad';
+	let sort = $state<SortKey>('relevance');
+	let format = $state('');
+	let protocol = $state('');
+	let hideRejected = $state(false);
+
+	/** Only formats actually present, so the filter never offers an empty option. */
+	const formats = $derived([...new Set(results.map(formatOf).filter(Boolean))].sort());
+
+	const rejectedCount = $derived(results.filter((r) => r.rejected_because).length);
+
+	const shown = $derived.by(() => {
+		let list = results.filter(
+			(r) =>
+				(!format || formatOf(r) === format) &&
+				(!protocol || r.protocol === protocol) &&
+				(!hideRejected || !r.rejected_because)
+		);
+
+		/* The server already returns the list in relevance order, with the quality
+		 * ranking breaking ties inside a relevance band. 'relevance' therefore means
+		 * "leave it alone" rather than re-sorting by score here, which would throw
+		 * that tie-break away. */
+		if (sort === 'relevance') return list;
+
+		const key = (r: IndexerResult) =>
+			sort === 'size' ? (r.size ?? 0) : sort === 'seeders' ? (r.seeders ?? 0) : -(r.age ?? 0);
+		// toSorted would be neater, but it needs a newer baseline than this build
+		// targets; copying first keeps the prop array untouched either way.
+		return [...list].sort((a, b) => key(b) - key(a));
+	});
+
+	let grabbing = $state<string | null>(null);
+	let grabbed = $state<Set<string>>(new Set());
+
+	/** Keyed by guid rather than index: the list reorders under sorting and
+	 *  filtering, so an index would mark the wrong row as sent. */
+	function keyOf(r: IndexerResult, i: number): string {
+		return r.guid ?? `${r.indexer ?? ''}:${r.title ?? ''}:${i}`;
 	}
 
-	function age(days?: number | null): string | null {
-		if (days == null) return null;
-		if (days === 0) return 'today';
-		if (days < 365) return `${days}d`;
-		return `${Math.floor(days / 365)}y`;
-	}
-
-	async function grab(result: IndexerResult, index: number) {
-		grabbing = index;
+	async function grab(result: IndexerResult, key: string) {
+		grabbing = key;
 		try {
-			await downloadResult(requestId, result);
-			grabbed.add(index);
+			// The request is created here, at the point of actually taking a release,
+			// rather than up front to make searching possible.
+			const id = requestId ?? (await ensureRequestId?.());
+			if (!id) {
+				toasts.error('Could not create the request to download into.');
+				return;
+			}
+			await downloadResult(id, result);
+			grabbed = new Set(grabbed).add(key);
 			toasts.success('Download started!');
 			onsuccess?.();
 		} catch (err) {
@@ -56,64 +100,52 @@
 {#if results.length === 0}
 	<p class="none">No results found.</p>
 {:else}
-	<div class="results">
-		{#each results as result, i (result.guid ?? i)}
-			<div class="result">
-				{#if result.info_url}
-					<a class="title" href={result.info_url} target="_blank" rel="noreferrer">
-						{result.title || '—'}
-					</a>
-				{:else}
-					<div class="title">{result.title || '—'}</div>
-				{/if}
+	<div class="controls">
+		<select bind:value={sort} aria-label="Sort releases">
+			{#each SORTS as s (s.key)}<option value={s.key}>{s.label}</option>{/each}
+		</select>
 
-				<div class="meta">
-					<div class="info">
-						{#if formatTag(result.title)}
-							<span class="tag">{formatTag(result.title)}</span>
-						{/if}
-						<span>{result.protocol === 'torrent' ? 'Torrent' : 'Usenet'}</span>
-						<span>{formatBytes(result.size)}</span>
-						{#if result.seeders != null}<span>{result.seeders}S</span>{/if}
-						{#if age(result.age)}<span class="dim">{age(result.age)}</span>{/if}
-						<span>{result.indexer || '—'}</span>
-						{#if result.score != null}
-							<span
-								class="score {scoreTone(result.score)}"
-								title={result.score >= 60 ? 'Would auto-download' : 'Would NOT auto-download'}
-							>
-								{result.score}%
-							</span>
-						{/if}
-					</div>
+		{#if formats.length > 1}
+			<select bind:value={format} aria-label="Filter by format">
+				<option value="">All formats</option>
+				{#each formats as f (f)}<option value={f}>{f}</option>{/each}
+			</select>
+		{/if}
 
-					<!--
-						v1 called querySelector('.prowlarr-dl-btn').onclick unconditionally
-						while only rendering the button for admins, so a non-admin reaching
-						this code threw and killed the whole result list. Guarded properly
-						here.
-					-->
-					{#if auth.isAdmin}
-						<button
-							type="button"
-							class="grab"
-							class:done={grabbed.has(i)}
-							disabled={grabbing === i || grabbed.has(i)}
-							onclick={() => grab(result, i)}
-						>
-							{#if grabbing === i}
-								<Icon name="spinner" size={14} />
-							{:else if grabbed.has(i)}
-								Sent
-							{:else}
-								Download
-							{/if}
-						</button>
-					{/if}
-				</div>
-			</div>
-		{/each}
+		<select bind:value={protocol} aria-label="Filter by protocol">
+			<option value="">Torrent and usenet</option>
+			<option value="torrent">Torrent</option>
+			<option value="usenet">Usenet</option>
+		</select>
+
+		{#if rejectedCount > 0}
+			<label class="check">
+				<input type="checkbox" bind:checked={hideRejected} />
+				Hide {rejectedCount} skipped
+			</label>
+		{/if}
 	</div>
+
+	<p class="count">
+		{shown.length} of {results.length} release{results.length === 1 ? '' : 's'}
+	</p>
+
+	{#if shown.length === 0}
+		<p class="none">Nothing matches those filters.</p>
+	{:else}
+		<div class="results">
+			{#each shown as result, i (keyOf(result, i))}
+				{@const key = keyOf(result, i)}
+				<ReleaseRow
+					{result}
+					{minRelevance}
+					grabbing={grabbing === key}
+					grabbed={grabbed.has(key)}
+					ongrab={() => grab(result, key)}
+				/>
+			{/each}
+		</div>
+	{/if}
 {/if}
 
 <style>
@@ -122,83 +154,43 @@
 		font-size: 0.85rem;
 	}
 
-	.results {
-		display: flex;
-		flex-direction: column;
-		gap: 0.35rem;
-	}
-
-	.result {
-		border: 1px solid var(--border);
-		border-radius: var(--radius);
-		padding: 0.5rem 0.65rem;
-	}
-
-	.title {
-		display: block;
-		font-size: 0.85rem;
-		word-break: break-word;
-	}
-
-	.meta {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: 0.5rem;
-		margin-top: 0.35rem;
-	}
-
-	.info {
+	.controls {
 		display: flex;
 		flex-wrap: wrap;
 		align-items: center;
 		gap: 0.4rem;
-		font-size: 0.78rem;
-		color: var(--text);
+		margin-bottom: 0.4rem;
 	}
 
-	.tag {
-		background: var(--surface2);
-		border-radius: 999px;
-		padding: 0.1rem 0.4rem;
-		font-size: 0.72rem;
+	/* Appearance comes from the base select rule in app.css. Only layout here.
+	   Each control grows to share a row and may shrink to nothing, because at
+	   16px (mandatory, see app.css) three or four of them do not fit a phone on
+	   one line and must wrap into pairs rather than overflow. */
+	.controls select {
+		flex: 1 1 auto;
+		min-width: 0;
 	}
 
-	.dim {
+	.check {
+		display: flex;
+		align-items: center;
+		gap: 0.3rem;
+		/* Sized on the label text, not stretched: a checkbox with a wide hit area
+		   either side of it looks like a mistake. */
+		flex: 0 0 auto;
+		font-size: 0.8rem;
 		color: var(--text-dim);
 	}
 
-	.score {
-		font-weight: 600;
+	.count {
+		margin: 0 0 0.4rem;
+		font-size: 0.78rem;
+		color: var(--text-dim);
 	}
 
-	.score.good {
-		color: var(--green);
-	}
-
-	.score.mid {
-		color: var(--yellow);
-	}
-
-	.score.bad {
-		color: var(--red);
-	}
-
-	.grab {
-		flex-shrink: 0;
-		padding: 0.2rem 0.6rem;
-		font-size: 0.8rem;
-		background: var(--accent);
-		color: #fff;
-		border: none;
-		border-radius: var(--radius);
-	}
-
-	.grab.done {
-		background: var(--green);
-	}
-
-	.grab:disabled {
-		opacity: 0.7;
+	.results {
+		display: flex;
+		flex-direction: column;
+		gap: 0.35rem;
 	}
 </style>

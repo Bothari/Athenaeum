@@ -519,6 +519,89 @@ async def _run_migrations(db):
         """)
         await db.execute("PRAGMA user_version = 17")
 
+    if current < 18:
+        # Download history has to outlive the things it describes. request_id was
+        # ON DELETE CASCADE, so deleting a request destroyed the record of what had
+        # been grabbed for it — demonstrated twice on production, once on a download
+        # that had succeeded, where the release title, indexer, guid and path all
+        # went with the request.
+        #
+        # So: no foreign keys at all, which is exactly why request_events survives
+        # everything. A dangling request_id or book_id is the intended outcome, not
+        # a defect — it means the request or book is gone and the history is not.
+        # book_id is added so a surviving row can still be traced to its book, and
+        # is backfilled from requests while those rows still exist.
+        #
+        # grab_source and relevance_score record WHY a release was chosen, so a bad
+        # automatic grab can be traced back to the threshold that let it through.
+        # failure_reason is what the download client said when it gave up.
+        await db.execute("""
+            CREATE TABLE downloads_new (
+                id                TEXT PRIMARY KEY,
+                kind              TEXT NOT NULL DEFAULT 'request',
+                request_id        TEXT,
+                book_id           TEXT,
+                series_id         TEXT,
+                type              TEXT,
+                title             TEXT,
+                indexer           TEXT,
+                guid              TEXT,
+                info_url          TEXT,
+                protocol          TEXT,
+                size              INTEGER,
+                download_client   TEXT,
+                download_id       TEXT,
+                download_path     TEXT,
+                proposed_mappings TEXT,
+                status            TEXT,
+                grab_source       TEXT,
+                relevance_score   INTEGER,
+                failure_reason    TEXT,
+                grabbed_at        TEXT NOT NULL,
+                updated_at        TEXT NOT NULL,
+                UNIQUE(request_id, guid),
+                UNIQUE(series_id, guid)
+            )
+        """)
+        await db.execute("""
+            INSERT INTO downloads_new
+                (id, kind, request_id, book_id, series_id, type, title, indexer,
+                 guid, info_url, protocol, size, download_client, download_id,
+                 download_path, proposed_mappings, status, grab_source,
+                 relevance_score, failure_reason, grabbed_at, updated_at)
+            SELECT d.id, d.kind, d.request_id,
+                   (SELECT r.book_id FROM requests r WHERE r.id = d.request_id),
+                   d.series_id, d.type, d.title, d.indexer, d.guid, d.info_url,
+                   d.protocol, d.size, d.download_client, d.download_id,
+                   d.download_path, d.proposed_mappings, d.status,
+                   NULL, NULL, NULL, d.grabbed_at, d.updated_at
+            FROM downloads d
+        """)
+        await db.execute("DROP TABLE downloads")
+        await db.execute("ALTER TABLE downloads_new RENAME TO downloads")
+        await db.execute("CREATE INDEX idx_downloads_request ON downloads(request_id)")
+        await db.execute("CREATE INDEX idx_downloads_book    ON downloads(book_id)")
+        await db.execute("CREATE INDEX idx_downloads_series  ON downloads(series_id)")
+        await db.execute("CREATE INDEX idx_downloads_status  ON downloads(status)")
+        await db.execute("CREATE INDEX idx_downloads_grabbed ON downloads(grabbed_at)")
+        await db.execute("PRAGMA user_version = 18")
+
+    if current < 19:
+        # Record where a format was actually organized to.
+        #
+        # Until now the destination was only ever re-derived from the book's author
+        # and title, which resolve_format_files openly called a guess: a Hardcover
+        # title rewrite already orphaned the files from delete. Making the layout
+        # user-configurable (ath-b9k.4) turns that from a corner case into a
+        # certainty — the moment someone edits their template, every previously
+        # organized book becomes unfindable, so delete would silently do nothing
+        # and a replacement could not supersede the old copy.
+        #
+        # Nullable, and derivation stays as the fallback: existing rows have no
+        # recorded path and must keep working.
+        await db.execute("ALTER TABLE book_formats ADD COLUMN organized_path TEXT")
+        await db.execute("PRAGMA user_version = 19")
+
     await db.commit()
 
 

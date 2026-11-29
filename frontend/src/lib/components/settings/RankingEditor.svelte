@@ -161,10 +161,6 @@
 
 	select {
 		padding: 0.2rem 0.5rem;
-		background: var(--bg);
-		color: var(--text);
-		border: 1px solid var(--border);
-		border-radius: var(--radius);
 		flex-shrink: 0;
 	}
 
