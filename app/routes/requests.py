@@ -646,7 +646,7 @@ async def _search_releases(
     if not prowlarr_settings.get("url") or not prowlarr_settings.get("api_key"):
         return {"results": [], "error": "Prowlarr not configured"}
 
-    from ..services.download_clients import prowlarr_search, build_prowlarr_query, _score_result
+    from ..services.download_clients import prowlarr_search, build_prowlarr_query, score_release
     from ..services.auto_search import DEFAULT_MIN_RELEVANCE, rank_results, rejection_reason
 
     query = build_prowlarr_query(title, author)
@@ -685,8 +685,12 @@ async def _search_releases(
     # series omnibus above the exact match, so asking for "Pines" listed the Wayward
     # Pines 1-3 pack first. That is the same fault auto-search had, where it was
     # worse because nothing was shown at all.
+    # score_release, not _score_result: the docstring above promises this
+    # endpoint and auto-search cannot return different verdicts for the same
+    # book, so both must judge a result the same way - including reading an
+    # indexer's structured author and title when it supplied them (ath-j1f).
     scored = [
-        (_score_result(r.get("title", ""), title, author), r)
+        (score_release(r, title, author), r)
         for r in ranked
     ]
     scored.sort(key=lambda pair: pair[0], reverse=True)
@@ -711,6 +715,12 @@ async def _search_releases(
             "seeders": r.get("seeders"),
             "leechers": r.get("leechers"),
             "age": r.get("age"),
+            # What the indexer itself says this is, where it said anything. Shown
+            # beside the release name because it is the authoritative answer to
+            # "which book is this?", and because it explains the relevance number:
+            # a release scored on these did not have to be parsed (ath-j1f).
+            "book_title": r.get("book_title") or None,
+            "book_author": r.get("book_author") or None,
             "score": score,
             "rejected_because": why,
             # Two separate gates, and conflating them is what made the old 60/40
@@ -800,6 +810,8 @@ async def search_all_requests():
                 "info_url": r.get("infoUrl"),
                 "seeders": r.get("seeders"),
                 "age": r.get("age"),
+                "book_title": r.get("book_title") or None,
+                "book_author": r.get("book_author") or None,
             }
         return {"request_id": row["id"], "book_title": row["title"],
                 "author": row["author"] or "", "type": row["type"],

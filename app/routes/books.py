@@ -978,6 +978,8 @@ async def search_series_pack(series_id: str, auth: dict = Depends(require_admin)
             "seeders": r.get("seeders"),
             "leechers": r.get("leechers"),
             "age": r.get("age"),
+            "book_title": r.get("book_title") or None,
+            "book_author": r.get("book_author") or None,
         }
         for r in raw_results
     ]

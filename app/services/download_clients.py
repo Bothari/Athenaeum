@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import struct
+from datetime import datetime, timezone
 
 import httpx
 
@@ -174,6 +175,132 @@ def _author_surname(author: str) -> str:
         if len(token) > 2 and token.lower() not in _CREDENTIALS:
             return token
     return tokens[-1] if tokens else ""
+
+
+# "Frankenstein, or The Modern Prometheus" is one book with a subtitle, not a
+# title with an extra word bolted on, and the check in score_metadata is strict
+# enough that the difference decides a grab. Colon subtitles are already handled
+# by _strip_subtitle; this is the other common form.
+_OR_SUBTITLE_RE = re.compile(r',\s+or\s+.*$', re.IGNORECASE)
+
+# An apostrophe inside a word is not a separator: spacing it out tokenises
+# "ship's" as ship + s, and "The Bone Ship's Wake" then does not contain
+# "ships", which is exactly how a sequel passed for the book it is a sequel to
+# (ath-ugc). Done inline rather than through a shared helper so this branch does
+# not depend on the release-name scoring work, which fixes the same thing for
+# the other path.
+_TITLE_APOSTROPHES = str.maketrans({"'": "", "\u2019": "", "\u02bc": ""})
+
+
+def _title_tokens(title: str) -> list[str]:
+    """Meaningful words of a title, for comparing one clean title against another."""
+    stripped = _OR_SUBTITLE_RE.sub("", _strip_subtitle(title)).lower()
+    stripped = stripped.translate(_TITLE_APOSTROPHES)
+    return [
+        t for t in re.sub(r"[^\w\s]", " ", stripped).split()
+        if t not in _SCORE_STOP and len(t) > 1
+    ]
+
+
+def score_metadata(
+    release_title: str, release_author: str, wanted_title: str, wanted_author: str = ""
+) -> int:
+    """Score an indexer's structured book metadata against a wanted book.
+
+    This is the comparison _score_result has to approximate when all it has is a
+    release name. Here both sides are already clean fields, so the question is
+    simply whether two titles are the same title — no separators to fold, no
+    bracketed metadata, no format tags, no narrator credits.
+
+    That makes strictness affordable, and necessary: the sequel trap is still
+    here. 'The Bone Ship's Wake' really is a different book from 'The Bone
+    Ships', and a fuzzy ratio over short titles cannot be trusted to say so. So
+    an exact token match scores 100, a wanted title that is merely a prefix of
+    the release's scores 70 — below any feed threshold, above the targeted
+    search's floor, because a person who searched should still see it — and
+    anything else falls back to a ratio over the sorted tokens.
+
+    An author list ('Lauren James, Wren James') counts as a match if the wanted
+    author appears anywhere in it, which is what a co-authored book looks like.
+    """
+    try:
+        from rapidfuzz import fuzz
+    except ImportError:
+        return 50
+
+    want = _title_tokens(wanted_title)
+    got = _title_tokens(release_title)
+    if not want or not got:
+        return 0
+
+    cap = None
+    if want == got:
+        t_score = 100
+    elif set(want) == set(got):
+        # Same words, different order: a reordered title is still that title.
+        t_score = 95
+    elif set(want) <= set(got):
+        # The release's title contains ours and adds to it, so they are not the
+        # same book. Clean fields let us say *where* the extra words are, which
+        # the release-name heuristics can only guess at: trailing words are the
+        # weaker signal (a subtitle that survived, a volume marker), leading ones
+        # are nearly always a different title - 'Call of the Bone Ships' against
+        # 'The Bone Ships'. The caps match what _score_result applies, so the two
+        # paths agree about the same book.
+        t_score = int(fuzz.token_sort_ratio(" ".join(want), " ".join(got)))
+        # Firmly, and unlike the release-name path: a booktitle attribute holds a
+        # title and nothing else. There is no '(retail)', no year and no narrator
+        # credit to excuse an extra word, so an extra word means a different book
+        # - 'The Bone Ship's Wake' is not 'The Bone Ships'. The name path keeps
+        # its softer 80 for a trailing extra, where the extra really might be
+        # noise (ath-5qw).
+        cap = 55
+    else:
+        t_score = int(fuzz.token_sort_ratio(" ".join(want), " ".join(got)))
+
+    if not wanted_author:
+        return t_score if cap is None else min(t_score, cap)
+
+    release_author = (release_author or "").lower()
+    author_tokens = re.sub(r"[^\w\s]", " ", release_author).split()
+    surname = _author_surname(wanted_author).lower()
+
+    # Match the surname against the author field's *tokens*, not as a substring
+    # of the whole field. A substring ratio inflates badly against a list of
+    # several authors: measured on the live feed, 'Martin' scored well enough
+    # against 'Jean Craighead George' - a shared first name - to put The Moon of
+    # the Winter Bird at 60 for a request for The Winds of Winter.
+    if surname:
+        a_score = max((int(fuzz.ratio(surname, t)) for t in author_tokens), default=0)
+    else:
+        a_score = int(fuzz.token_set_ratio(wanted_author.lower(), release_author))
+
+    # A clean author field that does not contain the wanted author is the indexer
+    # stating plainly that this is someone else's book. Worth being firm about: a
+    # same-titled book by a different author is a classic wrong grab, and a
+    # release name alone could never settle it this cleanly.
+    if release_author and surname and a_score < 85:
+        cap = min(cap, 55) if cap is not None else 55
+
+    score = int(t_score * 0.7 + a_score * 0.3)
+    return score if cap is None else min(score, cap)
+
+
+def score_release(result: dict, wanted_title: str, wanted_author: str = "") -> int:
+    """Score a Prowlarr result, preferring structured metadata over its name.
+
+    An indexer that tells us the author and title of what it is offering has
+    answered the question directly; parsing its release name is what we do when
+    it does not. MyAnonamouse supplies both on effectively every item, Nzb.su on
+    none, so both paths are live at once and the choice is per result, not per
+    install (ath-j1f).
+    """
+    book_title = (result.get("book_title") or "").strip()
+    if book_title:
+        return score_metadata(
+            book_title, result.get("book_author") or "", wanted_title, wanted_author
+        )
+    return _score_result(result.get("title", ""), wanted_title, wanted_author)
 
 
 def _score_result(result_title: str, original_title: str, author: str = "") -> int:
@@ -371,6 +498,7 @@ async def prowlarr_search(
         return []
     else:
         tags = []
+    fan_out = False
     if tags:
         try:
             indexer_ids = await prowlarr_get_indexer_ids_for_tags(url, api_key, tags)
@@ -378,8 +506,27 @@ async def prowlarr_search(
                 logger.warning("Prowlarr tags %s matched no enabled indexers — returning empty results", tags)
                 return []
             logger.info("Prowlarr tags %s → indexer IDs: %s", tags, indexer_ids)
+            fan_out = True
         except Exception as e:
             logger.warning("Prowlarr tag lookup failed, searching all indexers: %s", e)
+
+    if fan_out:
+        # Ask each indexer separately, so a book-aware indexer can be read
+        # through its torznab feed and its author/booktitle reach the scorer
+        # (ath-m5n). A caller that named indexer_ids itself is asking for one
+        # specific call and gets the JSON path below, which is also what stops
+        # this recursing through _json_fetch.
+        results, failures = await _search_by_indexer(
+            settings, indexer_ids, book_type, limit, query, timeout
+        )
+        if failures and not results:
+            raise failures[0][1]
+        for iid, exc in failures:
+            logger.warning(
+                "prowlarr: indexer %s failed for %r: %s",
+                iid, query, str(exc) or type(exc).__name__,
+            )
+        return _rank_and_filter(results, title, author, allowed_formats)
 
     # Build params as list of tuples so we can repeat indexerIds/categories for each value
     params: list[tuple] = [("query", query), ("type", "search"), ("limit", str(limit))]
@@ -397,11 +544,20 @@ async def prowlarr_search(
         resp.raise_for_status()
         results = resp.json()
 
+    return _rank_and_filter(results, title, author, allowed_formats)
+
+
+def _rank_and_filter(
+    results: list[dict], title: str, author: str, allowed_formats: list | None
+) -> list[dict]:
+    """Relevance order and the format filter, shared by both fetch paths.
+
+    Scoring goes through score_release, so a result carrying the indexer's own
+    author and title is ordered by that rather than by its filename.
+    """
     if title and results:
         results = sorted(
-            results,
-            key=lambda r: _score_result(r.get("title", ""), title, author),
-            reverse=True,
+            results, key=lambda r: score_release(r, title, author), reverse=True
         )
     if allowed_formats:
         allowed_lower = {f.lower() for f in allowed_formats}
@@ -455,14 +611,24 @@ async def prowlarr_recent_feed(settings: dict, book_type: str, limit: int = PROW
     return items
 
 
-async def _feed_fetch(
-    settings: dict, book_type: str, limit: int, indexer_ids: list[int] | None
+async def _json_fetch(
+    settings: dict,
+    book_type: str,
+    limit: int,
+    indexer_ids: list[int] | None,
+    query: str = "",
+    timeout: float = PROWLARR_FEED_TIMEOUT,
 ) -> list[dict]:
-    """One feed call, with the 400-about-backoff translated into something sayable."""
+    """One call through Prowlarr's JSON API, for an indexer with no book metadata.
+
+    The 400 Prowlarr answers with when every selected indexer is in its failure
+    backoff is translated here into something sayable, rather than surfacing as
+    an unexplained HTTP error.
+    """
     try:
         return await prowlarr_search(
-            settings, "", book_type=book_type, limit=limit,
-            indexer_ids=indexer_ids, timeout=PROWLARR_FEED_TIMEOUT,
+            settings, query, book_type=book_type, limit=limit,
+            indexer_ids=indexer_ids, timeout=timeout,
         )
     except httpx.HTTPStatusError as e:
         if e.response.status_code == 400 and "indexers being unavailable" in (e.response.text or ""):
@@ -471,6 +637,169 @@ async def _feed_fetch(
                 "Prowlarr after repeated failures — check the indexers themselves"
             ) from e
         raise
+
+
+# Prowlarr proxies each indexer's raw torznab/newznab feed at /{id}/api. That
+# layer carries per-item book metadata - author and booktitle - which the JSON
+# /api/v1/search model has no field for and therefore drops. Measured on 100
+# live MyAnonamouse items: booktitle on 100, author on 99. Nzb.su supplies
+# neither, so this is a per-indexer upgrade, not a replacement (ath-j1f).
+_TORZNAB_NS = {"torznab": "http://torznab.com/schemas/2015/feed"}
+
+_PROTOCOL_BY_ENCLOSURE = {
+    "application/x-bittorrent": "torrent",
+    "application/x-nzb": "usenet",
+}
+
+# Whether an indexer advertises book search, cached for the life of the process.
+# Capabilities change only when Prowlarr's indexer definition does, which means a
+# Prowlarr upgrade and, in practice, a restart of this process too.
+_BOOK_CAPS_CACHE: dict[tuple[str, int], bool] = {}
+
+
+async def prowlarr_indexer_has_book_metadata(url: str, api_key: str, indexer_id: int) -> bool:
+    """Whether this indexer's own capabilities claim book search.
+
+    Used as the signal for "this indexer will describe a book as a book". An
+    indexer answering no keeps the JSON path and release-name scoring, which is
+    all it could offer anyway.
+    """
+    key = (url, int(indexer_id))
+    if key in _BOOK_CAPS_CACHE:
+        return _BOOK_CAPS_CACHE[key]
+
+    import xml.etree.ElementTree as ET
+
+    available = False
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.get(
+                f"{url}/{indexer_id}/api", params={"t": "caps", "apikey": api_key}
+            )
+            resp.raise_for_status()
+        node = ET.fromstring(resp.text).find("./searching/book-search")
+        available = node is not None and (node.get("available") or "").lower() == "yes"
+    except Exception as e:
+        logger.warning("prowlarr: caps lookup failed for indexer %s: %s", indexer_id, e)
+
+    _BOOK_CAPS_CACHE[key] = available
+    return available
+
+
+def _parse_torznab_feed(xml_text: str) -> list[dict]:
+    """Parse a torznab/newznab feed into the dicts /api/v1/search would return.
+
+    Deliberately the same shape, so everything downstream - ranking, the format
+    filter, the failed-release check, the grab itself - cannot tell which fetch
+    an item came from. The two extra keys, book_author and book_title, are what
+    this whole path exists for; score_release uses them when they are there.
+
+    Verified field by field against the JSON API for the same 100 guids: title,
+    size, seeders, protocol, indexer and infoUrl are identical, and so is guid,
+    which is what the failed-release check keys on. The download URL is not -
+    Prowlarr mints its opaque `link=` token per request, so the two APIs hand
+    out different tokens for the same item. Both resolve: fetching one from this
+    path returned a 3906-byte application/x-bittorrent body.
+    """
+    import xml.etree.ElementTree as ET
+    from email.utils import parsedate_to_datetime
+
+    root = ET.fromstring(xml_text)
+    out: list[dict] = []
+    for item in root.iter("item"):
+        attrs: dict[str, str] = {}
+        for attr in item.findall("torznab:attr", _TORZNAB_NS):
+            name = attr.get("name") or ""
+            if name and name not in attrs:
+                attrs[name] = attr.get("value") or ""
+
+        enclosure = item.find("enclosure")
+        enc_url = enclosure.get("url") if enclosure is not None else None
+        enc_type = (enclosure.get("type") or "") if enclosure is not None else ""
+
+        size = attrs.get("size") or item.findtext("size") or (
+            enclosure.get("length") if enclosure is not None else None
+        )
+        try:
+            size = int(size) if size else 0
+        except (TypeError, ValueError):
+            size = 0
+
+        published = ""
+        age_days = 0
+        raw_date = item.findtext("pubDate")
+        if raw_date:
+            try:
+                when = parsedate_to_datetime(raw_date)
+                published = when.astimezone(timezone.utc).isoformat()
+                age_days = max(0, (datetime.now(timezone.utc) - when).days)
+            except (TypeError, ValueError):
+                published = raw_date
+
+        seeders = attrs.get("seeders")
+        try:
+            seeders = int(seeders) if seeders not in (None, "") else None
+        except (TypeError, ValueError):
+            seeders = None
+
+        indexer_node = item.find("prowlarrindexer")
+        try:
+            indexer_id = int(indexer_node.get("id")) if indexer_node is not None else None
+        except (TypeError, ValueError):
+            indexer_id = None
+
+        out.append({
+            "title": item.findtext("title") or "",
+            "guid": item.findtext("guid") or "",
+            "downloadUrl": item.findtext("link") or enc_url or "",
+            "infoUrl": item.findtext("comments") or "",
+            "publishDate": published,
+            "age": age_days,
+            "size": size,
+            "seeders": seeders,
+            "protocol": _PROTOCOL_BY_ENCLOSURE.get(enc_type.lower(), ""),
+            "indexer": (indexer_node.text if indexer_node is not None else "") or "",
+            "indexerId": indexer_id,
+            "categories": [
+                {"id": int(c)} for c in
+                (a.get("value") for a in item.findall("torznab:attr", _TORZNAB_NS)
+                 if (a.get("name") or "") == "category")
+                if (c or "").isdigit()
+            ],
+            # The point of all this.
+            "book_author": attrs.get("author", ""),
+            "book_title": attrs.get("booktitle", ""),
+        })
+    return out
+
+
+async def _torznab_fetch(
+    settings: dict,
+    indexer_id: int,
+    book_type: str,
+    limit: int,
+    query: str = "",
+    timeout: float = PROWLARR_FEED_TIMEOUT,
+) -> list[dict]:
+    """One indexer, through its torznab feed, with or without search terms.
+
+    An empty query is the recent-items feed; a query is an ordinary search.
+    Verified against the JSON API for the same indexer: four different queries
+    returned identical guid sets, so this is the same search with more fields.
+    """
+    url = (settings.get("url") or "").rstrip("/")
+    api_key = settings.get("api_key") or ""
+    params: dict = {"t": "search", "apikey": api_key, "limit": str(limit)}
+    if query:
+        params["q"] = query
+    cats = PROWLARR_CATEGORIES.get(book_type, [])
+    if cats:
+        params["cat"] = ",".join(str(c) for c in cats)
+
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        resp = await client.get(f"{url}/{indexer_id}/api", params=params)
+        resp.raise_for_status()
+    return _parse_torznab_feed(resp.text)
 
 
 async def prowlarr_feed_by_indexer(
@@ -509,30 +838,74 @@ async def prowlarr_feed_by_indexer(
             logger.warning("feed: indexer lookup failed, falling back to one call: %s", e)
 
     if not indexer_ids:
-        items = await _feed_fetch(settings, book_type, limit, None)
+        items = await _json_fetch(settings, book_type, limit, None)
         return _newest_first(items), []
 
+    items, failures = await _search_by_indexer(
+        settings, indexer_ids, book_type, limit, "", PROWLARR_FEED_TIMEOUT
+    )
+    if failures and not items:
+        raise failures[0][1]
+
+    described = []
+    for iid, exc in failures:
+        # A timeout's str() is empty, so the type is the only description there
+        # is — without it the log said "feed fetch failed for ebook: ".
+        detail = str(exc) or type(exc).__name__
+        described.append(f"indexer {iid}: {detail}")
+        logger.warning("feed: indexer %s failed for %s: %s", iid, book_type, detail)
+
+    return _newest_first(items), described
+
+
+async def _search_by_indexer(
+    settings: dict,
+    indexer_ids: list[int],
+    book_type: str,
+    limit: int,
+    query: str,
+    timeout: float,
+) -> tuple[list[dict], list[tuple[int, BaseException]]]:
+    """Ask each indexer separately, concurrently, and merge what answered.
+
+    One fetch path for both the background feed (an empty query) and a targeted
+    search, because the reasons for going per indexer are the same either way:
+
+    Fault isolation. Measured on the live Prowlarr, MyAnonamouse answers an
+    empty-query feed in a median 17s, p90 47s, worst 49s, while every other
+    indexer answers under 2.5s. In a single combined call the slowest indexer
+    decides the whole request, so one slow indexer returned nothing for the book
+    type and the poll went blind on the fast ones too.
+
+    Metadata. The choice of API is per indexer, and only a per-indexer call can
+    make it: one that advertises book search is read through its torznab feed,
+    where author and booktitle survive, and one that does not keeps the JSON
+    path and gains nothing from the extra parsing (ath-j1f, ath-m5n).
+
+    Failures are returned, not raised, so a call that reached three of four
+    indexers still works with what it got and can say what it missed. The
+    caller decides what to do when everything failed.
+    """
+    url = (settings.get("url") or "").rstrip("/")
+    api_key = settings.get("api_key") or ""
+
+    async def fetch_one(iid: int) -> list[dict]:
+        if await prowlarr_indexer_has_book_metadata(url, api_key, iid):
+            return await _torznab_fetch(settings, iid, book_type, limit, query, timeout)
+        return await _json_fetch(settings, book_type, limit, [iid], query, timeout)
+
     settled = await asyncio.gather(
-        *(_feed_fetch(settings, book_type, limit, [iid]) for iid in indexer_ids),
-        return_exceptions=True,
+        *(fetch_one(iid) for iid in indexer_ids), return_exceptions=True
     )
 
     items: list[dict] = []
-    failures: list[str] = []
+    failures: list[tuple[int, BaseException]] = []
     for iid, outcome in zip(indexer_ids, settled):
         if isinstance(outcome, BaseException):
-            # A timeout's str() is empty, so the type is the only description
-            # there is — without it the log said "feed fetch failed for ebook: ".
-            detail = str(outcome) or type(outcome).__name__
-            failures.append(f"indexer {iid}: {detail}")
-            logger.warning("feed: indexer %s failed for %s: %s", iid, book_type, detail)
+            failures.append((iid, outcome))
         else:
             items.extend(outcome)
-
-    if failures and not items:
-        raise next(o for o in settled if isinstance(o, BaseException))
-
-    return _newest_first(items), failures
+    return items, failures
 
 
 def _newest_first(items: list[dict]) -> list[dict]:

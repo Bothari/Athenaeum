@@ -35,6 +35,22 @@
 		return { tone: 'mid', why: `Too low a relevance match for auto-search${threshold}` };
 	});
 
+	/* Some indexers state the author and title of what they are offering, rather
+	 * than leaving it to be guessed from the filename. Where they do, that is
+	 * both the more trustworthy identification and the thing the relevance number
+	 * was actually computed from, so it is worth showing and worth saying so. */
+	const identified = $derived(
+		result.book_title?.trim()
+			? [result.book_title.trim(), result.book_author?.trim()].filter(Boolean).join(' — ')
+			: ''
+	);
+
+	const scoreTitle = $derived(
+		identified
+			? `${verdict.why}. Matched against the title and author the indexer supplied, not the release name.`
+			: verdict.why
+	);
+
 	const age = $derived.by(() => {
 		const days = result.age;
 		if (days == null) return null;
@@ -53,6 +69,13 @@
 		<div class="title">{result.title || '—'}</div>
 	{/if}
 
+	{#if identified}
+		<p class="identified" title="The indexer's own metadata for this release">
+			<span class="label">Indexer says</span>
+			{identified}
+		</p>
+	{/if}
+
 	<div class="meta">
 		<div class="info">
 			{#if format}<span class="tag">{format}</span>{/if}
@@ -62,7 +85,9 @@
 			{#if age}<span class="dim">{age}</span>{/if}
 			<span>{result.indexer || '—'}</span>
 			{#if result.score != null}
-				<span class="score {verdict.tone}" title={verdict.why}>{result.score}%</span>
+				<span class="score {verdict.tone}" title={scoreTitle}>
+					{result.score}%{#if identified}<span class="exact" aria-hidden="true">*</span>{/if}
+				</span>
 			{/if}
 		</div>
 
@@ -143,8 +168,30 @@
 		color: var(--text-dim);
 	}
 
+	.identified {
+		margin: 0.25rem 0 0;
+		font-size: 0.78rem;
+		color: var(--text-dim);
+		word-break: break-word;
+	}
+
+	.identified .label {
+		background: var(--surface2);
+		border-radius: 999px;
+		padding: 0.1rem 0.4rem;
+		margin-right: 0.3rem;
+		font-size: 0.72rem;
+	}
+
 	.score {
 		font-weight: 600;
+	}
+
+	/* Marks a relevance figure that came from the indexer's own metadata rather
+	   than from parsing the release name. The tooltip and the line above both
+	   explain it; this only has to be noticeable. */
+	.score .exact {
+		margin-left: 0.1rem;
 	}
 
 	.score.good {

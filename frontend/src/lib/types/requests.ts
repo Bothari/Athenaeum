@@ -15,9 +15,18 @@ export interface IndexerResult {
 	seeders?: number | null;
 	/** Age in days. */
 	age?: number | null;
-	/** Relevance percentage: how well the release name matches the book asked for.
-	 *  On its own it does NOT decide whether auto-search would take the release —
-	 *  see would_auto_grab. */
+	/** The title the indexer itself gave for this book, where it gave one. Only
+	 *  indexers advertising book search do; it is absent for the rest, which is
+	 *  why it is optional rather than a guarantee. When present, this is what the
+	 *  relevance score was computed from, instead of parsing the release name. */
+	book_title?: string | null;
+	/** The author the indexer itself gave. May list several for a co-authored
+	 *  book, exactly as the indexer wrote it. */
+	book_author?: string | null;
+	/** Relevance percentage: how well the release matches the book asked for —
+	 *  compared against book_title/book_author where the indexer supplied them,
+	 *  and against the release name otherwise. On its own it does NOT decide
+	 *  whether auto-search would take the release — see would_auto_grab. */
 	score?: number | null;
 	info_url?: string | null;
 	download_url?: string | null;

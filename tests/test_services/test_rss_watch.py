@@ -228,6 +228,10 @@ class TestPerIndexerFetch:
 
         monkeypatch.setattr(download_clients, "prowlarr_search", fake_search)
         monkeypatch.setattr(download_clients, "prowlarr_get_indexer_ids_for_tags", fake_ids)
+        # No capability lookup over the wire: these tests are about the fan-out,
+        # and an indexer with no book metadata is the JSON path they assert on.
+        for iid in (12, 2):
+            download_clients._BOOK_CAPS_CACHE[("u", iid)] = False
 
         items, failures = await download_clients.prowlarr_feed_by_indexer(
             {"url": "u", "api_key": "k", "tags": ["books"]}, "ebook"
@@ -257,6 +261,10 @@ class TestPerIndexerFetch:
 
         monkeypatch.setattr(download_clients, "prowlarr_search", fake_search)
         monkeypatch.setattr(download_clients, "prowlarr_get_indexer_ids_for_tags", fake_ids)
+        # No capability lookup over the wire: these tests are about the fan-out,
+        # and an indexer with no book metadata is the JSON path they assert on.
+        for iid in (12, 2):
+            download_clients._BOOK_CAPS_CACHE[("u", iid)] = False
 
         items, failures = await download_clients.prowlarr_feed_by_indexer(
             {"url": "u", "api_key": "k", "tags": ["books"]}, "ebook"
@@ -282,6 +290,10 @@ class TestPerIndexerFetch:
 
         monkeypatch.setattr(download_clients, "prowlarr_search", fake_search)
         monkeypatch.setattr(download_clients, "prowlarr_get_indexer_ids_for_tags", fake_ids)
+        # No capability lookup over the wire: these tests are about the fan-out,
+        # and an indexer with no book metadata is the JSON path they assert on.
+        for iid in (12, 2):
+            download_clients._BOOK_CAPS_CACHE[("u", iid)] = False
 
         with pytest.raises(httpx.ReadTimeout):
             await download_clients.prowlarr_feed_by_indexer(
