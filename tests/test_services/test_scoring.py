@@ -378,3 +378,23 @@ class TestSuffixExtraWords:
             "R J Barker - [Tide Child 01] - The Bone Ships (retail) (epub)",
             "The Bone Ships", "RJ Barker",
         ) == 100
+
+
+class TestApostrophes:
+    """An apostrophe inside a word is not a separator.
+
+    Spacing it out tokenised "The Bone Ship's Wake" as ship + s + wake, which
+    does not contain "ships" - so the wanted title was not recognised as a
+    prefix of the release's and the sequel escaped the extra-word cap at 82.
+    """
+
+    def test_a_possessive_does_not_split_the_word(self):
+        assert _normalise_release_title("The Bone Ship's Wake") == "the bone ships wake"
+
+    def test_a_typographic_apostrophe_too(self):
+        assert _normalise_release_title("The Bone Ship’s Wake") == "the bone ships wake"
+
+    def test_the_sequel_is_capped_not_merely_lowered(self):
+        s = _score_result("The Bone Ship's Wake by R J Barker [ENG / MP3]",
+                          "The Bone Ships", "RJ Barker")
+        assert s <= 80, "a trailing extra word caps at 80 on the name path"

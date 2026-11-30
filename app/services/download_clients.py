@@ -125,9 +125,22 @@ _SEPARATOR_RE = re.compile(r'\.(?!\d)|(?<!\d)\.|_')
 _BRACKETED_RE = re.compile(r'[\[\(\{][^\]\)\}]*[\]\)\}]')
 
 
+# An apostrophe inside a word is not a separator either, and spacing it out
+# silently defeated the extra-word checks: "The Bone Ship's Wake" tokenised as
+# ship + s + wake, which does not contain "ships", so the wanted title was not
+# recognised as a prefix of it and the release escaped the cap at 82 (ath-ugc).
+_APOSTROPHES = str.maketrans({"'": "", "\u2019": "", "\u02bc": ""})
+
+
+def _depunctuate(text: str) -> str:
+    """Drop apostrophes, then treat every other punctuation mark as a space."""
+    return re.sub(r'[^\w\s]', ' ', text.translate(_APOSTROPHES))
+
+
 def _normalise_release_title(title: str) -> str:
     """Lowercase a release title and fold separator punctuation to spaces."""
-    return re.sub(r'\s+', ' ', _SEPARATOR_RE.sub(' ', title.lower())).strip()
+    folded = _SEPARATOR_RE.sub(' ', title.lower().translate(_APOSTROPHES))
+    return re.sub(r'\s+', ' ', folded).strip()
 
 
 _SCORE_FORMAT_NOISE = frozenset({
@@ -233,17 +246,15 @@ def _apply_prefix_penalty(score: int, clean_result: str, full_title: str, author
 
     noise = _SCORE_STOP | _SCORE_FORMAT_NOISE
     if author:
-        noise = noise | set(re.sub(r'[^\w\s]', ' ', author.lower()).split())
+        noise = noise | set(_depunctuate(author.lower()).split())
 
     # For the positional check below, drop bracketed metadata first. A series
     # designation sitting in front of the title ('[The Last Horizon 05] - The
     # Commander') is not the signal this penalty is looking for, but it reads
     # identically to one positionally, and capped every such release at 40.
-    unbracketed_tokens = re.sub(
-        r'[^\w\s]', ' ', _BRACKETED_RE.sub(' ', clean_result)
-    ).split()
+    unbracketed_tokens = _depunctuate(_BRACKETED_RE.sub(' ', clean_result)).split()
     query_keywords = [
-        t for t in re.sub(r'[^\w\s]', ' ', full_title).split()
+        t for t in _depunctuate(full_title).split()
         if t not in _SCORE_STOP and len(t) > 1
     ]
     if not query_keywords:
