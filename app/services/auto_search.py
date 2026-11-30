@@ -19,7 +19,8 @@ from ..database import get_db
 from ..settings import get_settings, save_settings
 from ..services.download_clients import (
     ProwlarrIndexersUnavailable, prowlarr_search, prowlarr_feed_by_indexer,
-    build_prowlarr_query, _detect_format, _score_result,
+    score_release,
+    build_prowlarr_query, _detect_format,
 )
 from ..services.request_events import log_request_event, set_request_status
 
@@ -504,7 +505,7 @@ async def auto_search_request(request_id: str) -> bool:
     results = await _drop_failed_releases(results, request_id, book_id, row["type"])
 
     scored = [
-        (_score_result(r.get("title", ""), row["title"], row["author"] or ""), r)
+        (score_release(r, row["title"], row["author"] or ""), r)
         for r in results
     ]
     relevant = [r for score, r in scored if score >= min_relevance]
@@ -545,7 +546,7 @@ async def auto_search_request(request_id: str) -> bool:
         return False
 
     best = ranked[0]
-    best_score = _score_result(best.get("title", ""), row["title"], row["author"] or "")
+    best_score = score_release(best, row["title"], row["author"] or "")
 
     if not await grab_for_request(settings, request_id, book_id, best, best_score, "auto"):
         return False
@@ -580,9 +581,11 @@ async def _match_feed_to_request(
 ) -> dict | None:
     """Grab the best feed item that is plainly this request's book, if any.
 
-    Returns the release it snatched, or None. Scoring is the same _score_result
-    the targeted search uses, against a higher threshold, so a release the feed
-    takes is one a targeted search would also have taken.
+    Returns the release it snatched, or None. Scoring is the same score_release
+    the targeted search uses - the indexer's structured author and title where it
+    supplied them, the release name parsed where it did not - against a higher
+    threshold, so a release the feed takes is one a targeted search would also
+    have taken.
 
     Deliberately silent when nothing matches. The targeted search logs a
     request_event when it comes up empty, which is useful for a search a person
@@ -591,7 +594,9 @@ async def _match_feed_to_request(
     normal case and would bury the events that mean something.
     """
     title, author = row["title"], row["author"] or ""
-    scored = [(_score_result(i.get("title", ""), title, author), i) for i in items]
+    # score_release reads the indexer's own author/booktitle when it supplied
+    # them, and parses the release name when it did not (ath-j1f).
+    scored = [(score_release(i, title, author), i) for i in items]
     relevant = [(score, i) for score, i in scored if score >= min_relevance]
     if not relevant:
         return None
@@ -632,7 +637,7 @@ async def _match_feed_to_request(
         return None
 
     best = ranked[0]
-    best_score = _score_result(best.get("title", ""), title, author)
+    best_score = score_release(best, title, author)
     if not await grab_for_request(
         settings, row["id"], row["book_id"], best, best_score, "rss"
     ):
