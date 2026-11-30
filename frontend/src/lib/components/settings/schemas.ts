@@ -109,7 +109,7 @@ export const AUTO_SEARCH_FIELDS: FieldSpec[] = [
 		key: 'search_on_request',
 		label: 'Search immediately on request',
 		type: 'boolean',
-		hint: 'Trigger a search as soon as a request is created or approved. The scheduled task (configured in Tasks) controls periodic bulk searches.'
+		hint: 'Search the indexers as soon as a request is created or approved. This is the only targeted search a request gets - with it off, a request is only watched for passively, so leave it on unless you want a purely passive library.'
 	},
 	{
 		key: 'min_seeders',
@@ -120,12 +120,23 @@ export const AUTO_SEARCH_FIELDS: FieldSpec[] = [
 		hint: 'Torrent results below this are excluded. Set to 0 to disable.'
 	},
 	{
-		key: 'max_attempts',
-		label: 'Max search attempts',
+		key: 'watch_lead_days',
+		label: 'Start watching (days before release)',
 		type: 'number',
-		min: 1,
+		min: 0,
+		max: 365,
 		width: '80px',
-		hint: 'Stop retrying a request after this many failed searches.'
+		hint:
+			'A book is watched for this long before its release date, because indexers get a release weeks before it is published and the feeds only go back so far. Days, not weeks. A book with no known release date is always watched.'
+	},
+	{
+		key: 'min_feed_relevance',
+		label: 'Minimum feed relevance',
+		type: 'number',
+		min: 0,
+		max: 100,
+		width: '80px',
+		hint: 'How closely a new release in the indexer feeds must match a wanted book before it is grabbed unattended. 100 is an exact title and author match. Keep this high - the feeds carry everything the indexers post, not just books.'
 	}
 ];
 
@@ -161,7 +172,12 @@ export const DEFAULT_RANKING = [
 export const TASK_DEFS = [
 	{ key: 'library_sync', label: 'Library sync', default: '0 2 * * *', endpoint: '/sync/library' },
 	{ key: 'cache_refresh', label: 'Cache refresh', default: '0 3 * * *', endpoint: '/sync/cache-refresh' },
-	{ key: 'auto_search', label: 'Auto-search', default: '0 */6 * * *', endpoint: '/sync/auto-search' }
+	{
+		key: 'auto_search',
+		label: 'Auto-search (RSS watch)',
+		default: '*/30 * * * *',
+		endpoint: '/sync/auto-search'
+	}
 ] as const;
 
 export const DL_TYPE_LABELS: Record<string, string> = {

@@ -55,9 +55,9 @@ async def _run_cache_refresh():
 
 
 async def _run_auto_search():
-    from ..services.auto_search import run_auto_search_all
+    from ..services.auto_search import run_rss_watch
     try:
-        await run_auto_search_all()
+        await run_rss_watch()
     except Exception as e:
         logger.error(f"Manual auto-search failed: {e}", exc_info=True)
 

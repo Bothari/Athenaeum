@@ -57,3 +57,12 @@ export interface DownloadHistoryQuery {
 	limit?: number;
 	offset?: number;
 }
+
+/** How a release came to be grabbed, phrased for a person reading history.
+ *  'rss' is the standing feed watch; 'auto' is a targeted search we ran for a
+ *  request; anything else was a person choosing a release by hand. */
+export const GRAB_SOURCE_LABELS: Record<string, string> = {
+	auto: 'Auto-search',
+	rss: 'RSS watch',
+	manual: 'A person'
+};

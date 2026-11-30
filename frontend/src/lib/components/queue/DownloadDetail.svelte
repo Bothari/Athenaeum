@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { formatBytes, formatDateTime } from '$lib/format';
-	import type { DownloadHistoryItem } from '$lib/types/downloads';
+	import { GRAB_SOURCE_LABELS, type DownloadHistoryItem } from '$lib/types/downloads';
 
 	interface Props {
 		item: DownloadHistoryItem;
@@ -17,7 +17,7 @@
 			['Indexer', item.indexer],
 			['Protocol', item.protocol],
 			['Size', item.size ? formatBytes(item.size) : null],
-			['Grabbed by', item.grab_source === 'auto' ? 'Auto-search' : 'A person'],
+			['Grabbed by', GRAB_SOURCE_LABELS[item.grab_source ?? ''] ?? 'A person'],
 			['Relevance', item.relevance_score != null ? `${item.relevance_score}%` : null],
 			['Grabbed', formatDateTime(item.grabbed_at)],
 			['Last update', item.updated_at ? formatDateTime(item.updated_at) : null],

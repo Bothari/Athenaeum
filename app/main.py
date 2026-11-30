@@ -128,9 +128,9 @@ async def _library_sync_task():
 
 
 async def _auto_search_task():
-    """Run auto-search for all pending requested items."""
-    from .services.auto_search import run_auto_search_all
-    await run_auto_search_all()
+    """Check the indexer feeds for anything that satisfies an open request."""
+    from .services.auto_search import run_rss_watch
+    await run_rss_watch()
 
 
 async def _download_monitor_tick():
@@ -301,6 +301,15 @@ async def startup():
         await migrate_type_dirs_to_template()
     except Exception as e:
         logger.error("settings path-template migration failed: %s", e, exc_info=True)
+
+    # The auto_search task changed from a few-hourly bulk search into an RSS
+    # watch, which needs a far tighter cadence to be worth anything (ath-vdd).
+    from .services.auto_search import migrate_auto_search_cadence
+
+    try:
+        await migrate_auto_search_cadence()
+    except Exception as e:
+        logger.error("auto_search cadence migration failed: %s", e, exc_info=True)
 
     async def _backfill():
         try:

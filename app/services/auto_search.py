@@ -1,12 +1,25 @@
-"""Auto-search: find the best Prowlarr result for a request and snatch it."""
+"""Acquisition: the two ways a release gets found and grabbed.
+
+TARGETED SEARCH (auto_search_request) is a one-shot, used when there is a reason
+to go and look right now — a request was just created, a person pressed search,
+or a download failed and we are trying again.
+
+RSS WATCH (run_rss_watch) is the standing background mechanism: it polls each
+indexer's recent-items feed and matches new arrivals against every outstanding
+request, forever. It replaced re-searching every wanted title every few hours,
+which could never discover the moment a release appeared — the only question that
+matters for a book that does not exist yet — and which is why requests had been
+abandoned to a max-attempts counter that no longer exists (ath-vdd).
+"""
 import logging
 import re
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from ..database import get_db
-from ..settings import get_settings
+from ..settings import get_settings, save_settings
 from ..services.download_clients import (
-    prowlarr_search, build_prowlarr_query, _detect_format, _score_result,
+    ProwlarrIndexersUnavailable, prowlarr_search, prowlarr_feed_by_indexer,
+    build_prowlarr_query, _detect_format, _score_result,
 )
 from ..services.request_events import log_request_event, set_request_status
 
@@ -18,9 +31,100 @@ logger = logging.getLogger(__name__)
 # single-title request. Override per-install with auto_search.min_relevance.
 DEFAULT_MIN_RELEVANCE = 60
 
+# The feed gets a stricter default than a targeted search, deliberately. In a
+# targeted search the query has already constrained the candidates, so 60 is
+# scoring near-misses of a book we asked for. The feed is unconstrained — it is
+# whatever the indexers posted lately, and a snapshot of 450 items included a
+# Windows 11 ISO and several newspaper PDFs, because usenet indexers map loosely
+# into book categories. At 60, against hundreds of unrelated titles, a false
+# positive grabs a Windows ISO as a book, unattended and at 3am. Override
+# per-install with auto_search.min_feed_relevance.
+DEFAULT_MIN_FEED_RELEVANCE = 85
+
+# How far ahead of a book's release date to start watching for it.
+#
+# A release does not appear on the indexers on its release day. Measured on the
+# live indexers: Brandon Sanderson's 'The Fires of December' (released
+# 2026-12-08) was posted 2026-09-15, and Adrienne Young's 'Chosen Son'
+# (2026-12-15) was posted 2026-11-09 — 12 and 5 weeks early. The feed is a
+# 100-item-per-indexer window, so anything posted before we start watching has
+# scrolled out of it by the time we look, and only a targeted search would ever
+# find it again.
+#
+# This is therefore the deadline, not the release date: a request becomes
+# watchable this many days before its book is due. Nothing is lost by making it
+# generous — an unreleased book simply does not appear in the feed, so the extra
+# days cost one more title to score per poll and nothing else.
+# Override per-install with auto_search.watch_lead_days.
+DEFAULT_WATCH_LEAD_DAYS = 7
+
+
+def watch_horizon(auto_cfg: dict) -> str:
+    """The latest release date a request may have and still be watched today.
+
+    Returned as an ISO date so it compares directly against books.release_date,
+    which is stored as text. A book with no release date recorded is watched
+    regardless; this only decides how far into the future we look.
+    """
+    try:
+        lead = int(auto_cfg.get("watch_lead_days", DEFAULT_WATCH_LEAD_DAYS))
+    except (TypeError, ValueError):
+        lead = DEFAULT_WATCH_LEAD_DAYS
+    lead = max(0, lead)
+    return (date.today() + timedelta(days=lead)).isoformat()
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+# ── One-time settings migration ───────────────────────────────────────────────
+
+# What a feed watch should poll at. Matches the shipped default; defined here so
+# the migration and the default cannot drift apart.
+RSS_WATCH_CRON = "*/30 * * * *"
+
+
+async def migrate_auto_search_cadence() -> str | None:
+    """Re-pace an existing install's auto_search schedule for the feed watch.
+
+    The stored cron was tuned for a different mechanism: a few-hourly pass that
+    cost one Prowlarr search per wanted title. Left alone, this install would keep
+    polling the feed every four or six hours and miss almost everything, because a
+    fresh post is only near the top of a 100-item window for a short while.
+    Settings have no versioned migration system, so this is the same shape as
+    migrate_type_dirs_to_template: idempotent, and narrow about what it touches.
+
+    Deliberately conservative. It rewrites only a cron that is coarser than
+    hourly, which is the signature of the old mechanism, and leaves alone:
+      * a blank entry, which means the task is disabled (ath-w03) and is a choice
+      * anything already sub-hourly ('*/15 * * * *'), i.e. already feed-shaped
+      * anything hourly ('0 * * * *'), which is within the range *arrs use
+
+    Returns the new cron if it changed one, else None.
+    """
+    settings = await get_settings()
+    current = (settings.get("schedule", {}) or {}).get("auto_search")
+    if current is None:
+        return None
+    # Prod's value carried a trailing space, so normalise before parsing rather
+    # than after deciding.
+    fields = str(current).split()
+    if len(fields) != 5:
+        return None
+    minute, hour = fields[0], fields[1]
+    if minute.startswith("*/") or hour == "*":
+        return None
+
+    await save_settings({"schedule": {"auto_search": RSS_WATCH_CRON}})
+    logger.info(
+        "settings: auto_search schedule re-paced from %r to %r — the task now "
+        "watches the indexer feeds rather than re-searching every wanted title, "
+        "and wants to run far more often",
+        str(current).strip(), RSS_WATCH_CRON,
+    )
+    return RSS_WATCH_CRON
+
 
 
 # ── Series-pack detection ──────────────────────────────────────────────────────
@@ -210,6 +314,108 @@ SEARCHABLE_REQUEST_SQL = """(
 )"""
 
 
+# ── Shared grab path ──────────────────────────────────────────────────────────
+
+async def _drop_failed_releases(
+    results: list[dict], request_id: str, book_id: str, book_type: str
+) -> list[dict]:
+    """Remove releases whose guid already failed for this book.
+
+    Re-grabbing a release that failed last time produces the same failure, and on
+    the feed path it would do so every half hour forever, since a failed request
+    stays eligible. Matched on guid rather than title because the same release is
+    reposted under cosmetically different names.
+    """
+    async with get_db() as db:
+        failed_guids = {
+            g["guid"]
+            for g in await (
+                await db.execute(
+                    """SELECT DISTINCT guid FROM downloads
+                        WHERE guid IS NOT NULL AND status = 'failed'
+                          AND (request_id = ? OR (book_id = ? AND type IS ?))""",
+                    (request_id, book_id, book_type),
+                )
+            ).fetchall()
+            if g["guid"]
+        }
+    if not failed_guids:
+        return results
+    kept = [r for r in results if r.get("guid") not in failed_guids]
+    if len(kept) != len(results):
+        logger.info(
+            "skipping %d release(s) for %s that already failed",
+            len(results) - len(kept), request_id,
+        )
+    return kept
+
+
+async def grab_for_request(
+    settings: dict,
+    request_id: str,
+    book_id: str,
+    release: dict,
+    relevance: int,
+    grab_source: str,
+) -> bool:
+    """Hand one release to a download client and record it against the request.
+
+    Shared by the targeted search and the RSS watch, so a feed grab lands in the
+    database exactly as an auto-search grab does: same downloads row, same request
+    event, same status transition. The two paths differ only in how the release was
+    found, which is what grab_source records - 'auto', 'rss' or 'manual'. Keeping
+    one implementation is what stops them drifting into two slightly different
+    notions of having snatched something.
+
+    The event stays 'auto_search_snatched' for both rather than gaining a feed
+    variant: a timeline that renders one and not the other would silently show
+    nothing for half the grabs.
+    """
+    download_url = release.get("downloadUrl") or ""
+    if not download_url:
+        return False
+
+    from .downloads import NoClientConfigured, create_download, select_client
+
+    protocol = release.get("protocol")
+    try:
+        client, client_name = select_client(settings, protocol)
+    except NoClientConfigured as e:
+        logger.warning("%s: %s for %s", grab_source, e, request_id)
+        return False
+
+    try:
+        download_id = await client.add(download_url)
+    except Exception as e:
+        logger.warning("%s: download client error for %s: %s", grab_source, request_id, e)
+        async with get_db() as db:
+            await log_request_event(db, request_id, "auto_search_failed",
+                                    {"reason": f"download client: {e}"}, book_id=book_id)
+            await db.commit()
+        return False
+
+    now = _now()
+    async with get_db() as db:
+        await create_download(
+            db, release=release, download_client=client_name,
+            download_id=download_id, request_id=request_id, book_id=book_id,
+            grab_source=grab_source, relevance_score=relevance,
+        )
+        await log_request_event(db, request_id, "auto_search_snatched", {
+            "title": release.get("title"),
+            "indexer": release.get("indexer"),
+            "protocol": protocol,
+            "size": release.get("size"),
+            "seeders": release.get("seeders"),
+            "format": _detect_format(release.get("title", "")),
+            "grab_source": grab_source,
+            "relevance": relevance,
+        }, book_id=book_id)
+        await set_request_status(db, request_id, "snatched", now, book_id=book_id)
+        await db.commit()
+    return True
+
+
 async def auto_search_request(request_id: str) -> bool:
     """Search Prowlarr for the given request and snatch the best result.
 
@@ -241,15 +447,19 @@ async def auto_search_request(request_id: str) -> bool:
         return False
 
     release_date = row["release_date"] or ""
-    if release_date and release_date > date.today().isoformat():
-        logger.info("auto_search: skipping %s — not yet released (%s)", request_id, release_date)
+    horizon = watch_horizon(auto_cfg)
+    if release_date and release_date > horizon:
+        logger.info(
+            "auto_search: skipping %s — not due until %s, beyond the watch horizon %s",
+            request_id, release_date, horizon,
+        )
         return False
 
-    max_attempts = int(auto_cfg.get("max_attempts", 10))
-    if row["search_count"] >= max_attempts:
-        logger.info("auto_search: skipping %s — max attempts reached", request_id)
-        return False
-
+    # No attempt counter. A request is never given up on: if a targeted search
+    # finds nothing, the RSS watch keeps looking at every new arrival for as long
+    # as the request exists. search_count is still incremented below, as a record
+    # of how many targeted searches this request has had — it is history now, not
+    # a gate (ath-vdd).
     now = _now()
     async with get_db() as db:
         await db.execute(
@@ -291,27 +501,7 @@ async def auto_search_request(request_id: str) -> bool:
     # position 0 — scoring only that one made the request look unmatchable while the
     # standalone release sat directly beneath it. Requesting "Pines" found a 3-book
     # pack at relevance 55 and gave up, with two exact matches at 100 in the list.
-    async with get_db() as db:
-        failed_guids = {
-            g["guid"]
-            for g in await (
-                await db.execute(
-                    """SELECT DISTINCT guid FROM downloads
-                        WHERE guid IS NOT NULL AND status = 'failed'
-                          AND (request_id = ? OR (book_id = ? AND type IS ?))""",
-                    (request_id, book_id, row["type"]),
-                )
-            ).fetchall()
-            if g["guid"]
-        }
-    if failed_guids:
-        before = len(results)
-        results = [r for r in results if r.get("guid") not in failed_guids]
-        if len(results) != before:
-            logger.info(
-                "auto_search: skipping %d release(s) for %s that already failed",
-                before - len(results), request_id,
-            )
+    results = await _drop_failed_releases(results, request_id, book_id, row["type"])
 
     scored = [
         (_score_result(r.get("title", ""), row["title"], row["author"] or ""), r)
@@ -357,88 +547,209 @@ async def auto_search_request(request_id: str) -> bool:
     best = ranked[0]
     best_score = _score_result(best.get("title", ""), row["title"], row["author"] or "")
 
-    protocol = best.get("protocol")
-    download_url = best.get("downloadUrl") or ""
-    if not download_url:
+    if not await grab_for_request(settings, request_id, book_id, best, best_score, "auto"):
         return False
-
-    from .downloads import NoClientConfigured, create_download, select_client
-
-    try:
-        client, client_name = select_client(settings, protocol)
-    except NoClientConfigured as e:
-        logger.warning("auto_search: %s for %s", e, request_id)
-        return False
-
-    try:
-        download_id = await client.add(download_url)
-    except Exception as e:
-        logger.warning("auto_search: download client error for %s: %s", request_id, e)
-        async with get_db() as db:
-            await log_request_event(db, request_id, "auto_search_failed",
-                                    {"reason": f"download client: {e}"}, book_id=book_id)
-            await db.commit()
-        return False
-
-    now = _now()
-    async with get_db() as db:
-        await create_download(
-            db, release=best, download_client=client_name,
-            download_id=download_id, request_id=request_id, book_id=book_id,
-            grab_source="auto", relevance_score=best_score,
-        )
-        await log_request_event(db, request_id, "auto_search_snatched", {
-            "title": best.get("title"),
-            "indexer": best.get("indexer"),
-            "protocol": protocol,
-            "size": best.get("size"),
-            "seeders": best.get("seeders"),
-            "format": _detect_format(best.get("title", "")),
-        }, book_id=book_id)
-        await set_request_status(db, request_id, "snatched", now, book_id=book_id)
-        await db.commit()
 
     logger.info("auto_search: snatched %r for request %s", best.get("title"), request_id)
     return True
 
 
-# ── Bulk run (scheduled task + manual trigger) ─────────────────────────────────
+# ── RSS watch (scheduled task + manual trigger) ────────────────────────────────
 
-async def run_auto_search_all():
-    """Search all pending requests. Called by the task loop and the manual /sync/auto-search endpoint."""
+# Columns every eligible request needs for matching, in one place so the feed
+# watcher and the single-request search cannot disagree about what a request is.
+_WANTED_SQL = """
+    SELECT r.id, r.type, r.book_id, b.title,
+           (SELECT a.name FROM authors a
+             JOIN book_authors ba ON ba.author_id = a.id
+            WHERE ba.book_id = r.book_id
+            ORDER BY ba.author_position LIMIT 1) as author
+      FROM requests r JOIN books b ON b.id = r.book_id
+     -- The parameter is the watch horizon (see watch_horizon), not today: a book
+     -- is watched for a while before it is due, because that is when it is
+     -- posted. An unknown release date never excludes a request.
+     WHERE (b.release_date IS NULL OR b.release_date = '' OR b.release_date <= ?)
+       AND """ + SEARCHABLE_REQUEST_SQL
+
+
+async def _match_feed_to_request(
+    settings: dict,
+    row,
+    items: list[dict],
+    min_relevance: int,
+) -> dict | None:
+    """Grab the best feed item that is plainly this request's book, if any.
+
+    Returns the release it snatched, or None. Scoring is the same _score_result
+    the targeted search uses, against a higher threshold, so a release the feed
+    takes is one a targeted search would also have taken.
+
+    Deliberately silent when nothing matches. The targeted search logs a
+    request_event when it comes up empty, which is useful for a search a person
+    asked for; doing that here would write one row per wanted request per poll —
+    thousands a week saying "the feed did not contain this book", which is the
+    normal case and would bury the events that mean something.
+    """
+    title, author = row["title"], row["author"] or ""
+    scored = [(_score_result(i.get("title", ""), title, author), i) for i in items]
+    relevant = [(score, i) for score, i in scored if score >= min_relevance]
+    if not relevant:
+        return None
+
+    candidates = await _drop_failed_releases(
+        [i for _, i in relevant], row["id"], row["book_id"], row["type"]
+    )
+    if not candidates:
+        return None
+
+    auto_cfg = settings.get("auto_search", {})
+    general = settings.get("general", {})
+    fmt_key = "allowed_audiobook_formats" if row["type"] == "audiobook" else "allowed_ebook_formats"
+    ranked = rank_results(
+        candidates,
+        auto_cfg.get("ranking") or [],
+        general.get(fmt_key) or [],
+        int(auto_cfg.get("min_seeders", 1)),
+    )
+    if not ranked:
+        # Something matched the book and the hard filters threw it all out. Worth
+        # an event, unlike the empty case: it is the actionable half of "nothing
+        # happened", and it fires rarely enough not to flood the timeline.
+        rejected = explain_rejections(
+            candidates, general.get(fmt_key) or [], int(auto_cfg.get("min_seeders", 1))
+        )
+        logger.info("rss_watch: %s — %s", row["id"], rejected["summary"])
+        async with get_db() as db:
+            await log_request_event(
+                db, row["id"], "auto_search_unusable",
+                {"source": "rss", "relevant": len(candidates),
+                 "reason": rejected["summary"],
+                 "rejected_by": rejected["counts"],
+                 "examples": rejected["examples"]},
+                book_id=row["book_id"],
+            )
+            await db.commit()
+        return None
+
+    best = ranked[0]
+    best_score = _score_result(best.get("title", ""), title, author)
+    if not await grab_for_request(
+        settings, row["id"], row["book_id"], best, best_score, "rss"
+    ):
+        return None
+
+    logger.info(
+        "rss_watch: snatched %r (relevance %d) for request %s from the feed",
+        best.get("title"), best_score, row["id"],
+    )
+    return best
+
+
+async def run_rss_watch():
+    """Match every new arrival in the indexer feeds against every open request.
+
+    This is the scheduled task formerly known as bulk auto-search, and it keeps
+    the 'auto_search' task identity so an existing schedule, task_state row and UI
+    label all still mean something. What it does underneath is the opposite: one
+    feed call per book type replaces one targeted search per wanted title, which
+    is both far cheaper and the only shape that can catch a release in the hours
+    after it is posted.
+
+    Called by the task loop and by POST /sync/auto-search.
+    """
     settings = await get_settings()
     auto_cfg = settings.get("auto_search", {})
-    max_attempts = int(auto_cfg.get("max_attempts", 10))
-
-    today = date.today().isoformat()
-    async with get_db() as db:
-        rows = await (
-            await db.execute(
-                """SELECT r.id FROM requests r JOIN books b ON b.id = r.book_id
-                   WHERE r.search_count < ?
-                   AND (b.release_date IS NULL OR b.release_date = '' OR b.release_date <= ?)
-                   AND """ + SEARCHABLE_REQUEST_SQL,
-                (max_attempts, today),
-            )
-        ).fetchall()
-
-    if not rows:
-        await _set_task_done("no pending requests")
+    prowlarr_cfg = settings.get("prowlarr", {})
+    if not prowlarr_cfg.get("url") or not prowlarr_cfg.get("api_key"):
+        await _set_task_done("Prowlarr is not configured")
         return
 
-    await _set_task_running(f"searching {len(rows)} request(s)...")
+    horizon = watch_horizon(auto_cfg)
+    async with get_db() as db:
+        rows = await (await db.execute(_WANTED_SQL, (horizon,))).fetchall()
+
+    if not rows:
+        await _set_task_done("no requests waiting")
+        return
+
+    await _set_task_running(f"checking feeds against {len(rows)} request(s)...")
+
+    # One feed per book type, not per request — the whole saving. Audiobook and
+    # ebook categories are different, so a single call cannot serve both.
+    feeds: dict[str, list[dict]] = {}
+    failed_types: list[str] = []
+    fetch_errors: list[str] = []
+    partial: list[str] = []
+    for book_type in sorted({r["type"] for r in rows}):
+        try:
+            feeds[book_type], indexer_failures = await prowlarr_feed_by_indexer(
+                prowlarr_cfg, book_type
+            )
+            # Reached some indexers but not all: the poll is still useful, and
+            # saying so is the difference between a quiet day and a blind spot.
+            for f in indexer_failures:
+                partial.append(f"{book_type} {f}")
+        except Exception as e:
+            # A timeout carries no message, so without the type this line read
+            # "feed fetch failed for ebook: " and said nothing (ath-vdd).
+            detail = str(e) or type(e).__name__
+            logger.warning("rss_watch: feed fetch failed for %s: %s", book_type, detail)
+            feeds[book_type] = []
+            failed_types.append(book_type)
+            # Prowlarr's own explanation beats ours when it has one, since the fix
+            # is on its side of the line.
+            if isinstance(e, ProwlarrIndexersUnavailable):
+                fetch_errors.append(str(e))
+            else:
+                fetch_errors.append(f"{book_type} feed fetch failed: {detail}")
+
+    if partial:
+        logger.warning("rss_watch: incomplete feeds — %s", "; ".join(partial))
+
+    items_seen = sum(len(v) for v in feeds.values())
+    if not items_seen:
+        # Distinguish "the feeds are empty" from "Prowlarr would not talk to us":
+        # the first is a quiet day, the second needs fixing.
+        if fetch_errors:
+            await _set_task_done(fetch_errors[0])
+        elif failed_types:
+            await _set_task_done(f"feed fetch failed for {', '.join(failed_types)}")
+        else:
+            await _set_task_done("feeds returned no items")
+        return
+
+    min_relevance = int(auto_cfg.get("min_feed_relevance") or DEFAULT_MIN_FEED_RELEVANCE)
 
     snatched = 0
     errors = 0
+    # One release satisfies one request. Two requests can legitimately score the
+    # same feed item highly — the same title wanted by two library entries, or a
+    # duplicate book row — and without this the poll would hand the identical
+    # release to a download client twice in the same pass.
+    taken: set = set()
     for row in rows:
+        items = [i for i in (feeds.get(row["type"]) or []) if i.get("guid") not in taken]
+        if not items:
+            continue
         try:
-            if await auto_search_request(row["id"]):
+            grabbed = await _match_feed_to_request(settings, row, items, min_relevance)
+            if grabbed:
                 snatched += 1
+                taken.add(grabbed.get("guid"))
         except Exception as e:
             errors += 1
-            logger.warning("auto_search: failed for request %s: %s", row["id"], e)
+            logger.warning("rss_watch: failed for request %s: %s", row["id"], e)
 
-    parts = [f"{snatched}/{len(rows)} snatched"]
+    parts = [f"{items_seen} feed item(s) against {len(rows)} request(s)"]
+    parts.append(f"{snatched} snatched" if snatched else "nothing matched")
+    if failed_types:
+        parts.append(f"feed fetch failed for {', '.join(failed_types)}")
+    if partial:
+        # Name the indexers, not just the count: a feed that is quietly missing
+        # one indexer looks exactly like a quiet day from the outside.
+        parts.append(f"incomplete feeds ({'; '.join(partial)})")
     if errors:
-        parts.append(f"{errors} errors")
-    await _set_task_done(", ".join(parts))
+        parts.append(f"{errors} error(s)")
+    result = ", ".join(parts)
+    logger.info("rss_watch: %s", result)
+    await _set_task_done(result)

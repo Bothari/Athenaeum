@@ -41,12 +41,23 @@ DEFAULT_SETTINGS = {
     "schedule": {
         "library_sync": "0 2 * * *",
         "cache_refresh": "0 3 * * *",
-        "auto_search": "0 */6 * * *",
+        # An RSS watch wants to be frequent — the window for catching a fresh
+        # post is short, and one feed call now replaces one search per wanted
+        # title, so this is cheaper than the 6-hourly bulk search it replaced.
+        # *arrs use 15-60 minutes. A blank entry still means disabled (ath-w03).
+        "auto_search": "*/30 * * * *",
     },
     "auto_search": {
-        "search_on_request": False,
+        # With no periodic bulk search, this is the only targeted search a new
+        # request ever gets — off means the request is never actively looked for,
+        # only passively watched. Hence the default flip (ath-vdd).
+        "search_on_request": True,
         "min_seeders": 1,
-        "max_attempts": 10,
+        "min_feed_relevance": 85,
+        # Start watching this many days before a book is due: releases reach the
+        # indexers weeks ahead of publication, and the feed window is short
+        # (ath-vdd).
+        "watch_lead_days": 7,
         "ranking": [
             {"criterion": "format",  "enabled": True},
             {"criterion": "seeders", "enabled": True},
