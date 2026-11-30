@@ -526,6 +526,7 @@ async def auto_search_request(request_id: str) -> bool:
         return False
 
     ranked = rank_results(relevant, ranking, allowed_formats, min_seeders)
+    ranked = _most_relevant_first(ranked, row["title"], row["author"] or "")
 
     if not ranked:
         # "nothing matched" and "everything that matched was excluded by your
@@ -553,6 +554,29 @@ async def auto_search_request(request_id: str) -> bool:
 
     logger.info("auto_search: snatched %r for request %s", best.get("title"), request_id)
     return True
+
+
+def _most_relevant_first(ranked: list[dict], title: str, author: str) -> list[dict]:
+    """Re-order an already-ranked list so relevance leads and quality follows.
+
+    rank_results answers "which of these is the better file" - format, seeders,
+    size, age. It knows nothing about which book they are, and relevance used to
+    be only a gate: everything above the threshold went into the quality stack
+    and whatever came out on top was grabbed. So a release that is a different
+    book could win on being bigger or better seeded than the right one.
+
+    That is not hypothetical. Searching for 'The Bone Ships' with 'size, prefer
+    larger' ranked above seeders - an ordering the settings UI offers - put The
+    Bone Ship's Wake first at relevance 80, with an exact 100 match third in the
+    same list, and the targeted search would have grabbed the sequel.
+
+    Python's sort is stable, so sorting the ranked list by relevance keeps the
+    quality order within each relevance level. The result is the best file among
+    the most relevant releases, which is also exactly what the manual search list
+    shows at the top - so what auto-search takes is the row a person would have
+    clicked (ath-xta).
+    """
+    return sorted(ranked, key=lambda r: score_release(r, title, author), reverse=True)
 
 
 # ── RSS watch (scheduled task + manual trigger) ────────────────────────────────
@@ -616,6 +640,7 @@ async def _match_feed_to_request(
         general.get(fmt_key) or [],
         int(auto_cfg.get("min_seeders", 1)),
     )
+    ranked = _most_relevant_first(ranked, title, author)
     if not ranked:
         # Something matched the book and the hard filters threw it all out. Worth
         # an event, unlike the empty case: it is the actionable half of "nothing

@@ -231,3 +231,40 @@ class TestRankResultsStillFiltersTheSame:
         results = [_r("Good Series 1-3 by An Author [epub]", seeders=10)]
         assert rank_results(results, RANKING, ["epub"], 1, filter_series_packs=False)
         assert rank_results(results, RANKING, ["epub"], 1) == []
+
+
+class TestRelevanceLeadsSelection:
+    """Relevance was a gate, not a preference, and that could grab a sequel.
+
+    rank_results answers "which is the better file" and knows nothing about which
+    book it is. Everything over the threshold went into it and the winner was
+    grabbed, so searching for 'The Bone Ships' with 'size, prefer larger' above
+    seeders - an ordering the settings UI offers - put The Bone Ship's Wake first
+    at relevance 80 with an exact 100 match third, and the search would have
+    taken the sequel.
+    """
+
+    def test_the_exact_match_wins_over_a_better_seeded_wrong_book(self):
+        from app.services.auto_search import _most_relevant_first
+
+        exact = {"title": "The Bone Ships by R J Barker [ENG / EPUB]",
+                 "book_title": "The Bone Ships", "book_author": "R J Barker"}
+        sequel = {"title": "The Bone Ship's Wake by R J Barker [ENG / EPUB]",
+                  "book_title": "The Bone Ship's Wake", "book_author": "R J Barker"}
+
+        # The quality stack has already put the wrong book first.
+        out = _most_relevant_first([sequel, exact], "The Bone Ships", "RJ Barker")
+        assert out[0] is exact
+
+    def test_quality_order_survives_within_one_relevance_level(self):
+        """The point of a stable sort: two releases of the same book keep the
+        order the ranking stack chose for them."""
+        from app.services.auto_search import _most_relevant_first
+
+        better = {"title": "The Bone Ships by R J Barker [ENG / EPUB]",
+                  "book_title": "The Bone Ships", "book_author": "R J Barker"}
+        worse = {"title": "The Bone Ships by R J Barker [ENG / MOBI]",
+                 "book_title": "The Bone Ships", "book_author": "R J Barker"}
+
+        out = _most_relevant_first([better, worse], "The Bone Ships", "RJ Barker")
+        assert out == [better, worse]
