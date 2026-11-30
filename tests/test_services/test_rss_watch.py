@@ -81,12 +81,16 @@ def _wire(monkeypatch, feeds, settings=None, client=None):
         calls.append(book_type)
         if isinstance(feeds, Exception):
             raise feeds
-        return list(feeds.get(book_type, []))
+        # (items, per-indexer failures) — the watcher reports the second half.
+        value = feeds.get(book_type, [])
+        if isinstance(value, tuple):
+            return list(value[0]), list(value[1])
+        return list(value), []
 
     async def fake_settings():
         return settings if settings is not None else SETTINGS
 
-    monkeypatch.setattr(auto_search, "prowlarr_recent_feed", fake_feed)
+    monkeypatch.setattr(auto_search, "prowlarr_feed_by_indexer", fake_feed)
     monkeypatch.setattr(auto_search, "get_settings", fake_settings)
     monkeypatch.setattr(downloads, "select_client", lambda *_a, **_k: (client, "sabnzbd"))
     return client, calls
@@ -198,6 +202,128 @@ class TestFeedFetch:
         # cannot assume recency. An undated item sorts last but is NOT dropped —
         # it is still a candidate.
         assert [i["title"] for i in feed] == ["new", "old", "undated"]
+
+
+class TestPerIndexerFetch:
+    """One call per indexer, so the slowest cannot decide the whole poll.
+
+    Measured on the live Prowlarr: MyAnonamouse answers an empty-query feed in a
+    median 17s and a p90 of 47s, while every other indexer answers under 2.5s.
+    With a single combined call and a 30s timeout, 11 of 28 real calls lost the
+    whole book type - including the fast indexer's items.
+    """
+
+    @pytest.mark.asyncio
+    async def test_each_tagged_indexer_is_fetched_separately(self, monkeypatch):
+        from app.services import download_clients
+
+        asked = []
+
+        async def fake_search(_s, _q, book_type="", limit=50, indexer_ids=None, timeout=None, **_kw):
+            asked.append((tuple(indexer_ids or ()), timeout))
+            return [{"title": f"from {indexer_ids}", "publishDate": "2026-11-01T00:00:00Z"}]
+
+        async def fake_ids(*_a, **_kw):
+            return [12, 2]
+
+        monkeypatch.setattr(download_clients, "prowlarr_search", fake_search)
+        monkeypatch.setattr(download_clients, "prowlarr_get_indexer_ids_for_tags", fake_ids)
+
+        items, failures = await download_clients.prowlarr_feed_by_indexer(
+            {"url": "u", "api_key": "k", "tags": ["books"]}, "ebook"
+        )
+
+        assert sorted(a[0] for a in asked) == [(2,), (12,)]
+        assert failures == []
+        assert len(items) == 2, "both indexers' items are merged"
+        # Nobody is waiting on a background poll, and the slow indexer needs it.
+        assert all(a[1] == download_clients.PROWLARR_FEED_TIMEOUT for a in asked)
+        assert download_clients.PROWLARR_FEED_TIMEOUT >= 60
+
+    @pytest.mark.asyncio
+    async def test_one_slow_indexer_does_not_lose_the_other(self, monkeypatch):
+        """The failure this was built for: a timeout on one indexer only."""
+        import httpx
+
+        from app.services import download_clients
+
+        async def fake_search(_s, _q, indexer_ids=None, **_kw):
+            if indexer_ids == [12]:
+                raise httpx.ReadTimeout("")
+            return [{"title": "kept", "publishDate": "2026-11-01T00:00:00Z"}]
+
+        async def fake_ids(*_a, **_kw):
+            return [12, 2]
+
+        monkeypatch.setattr(download_clients, "prowlarr_search", fake_search)
+        monkeypatch.setattr(download_clients, "prowlarr_get_indexer_ids_for_tags", fake_ids)
+
+        items, failures = await download_clients.prowlarr_feed_by_indexer(
+            {"url": "u", "api_key": "k", "tags": ["books"]}, "ebook"
+        )
+
+        assert [i["title"] for i in items] == ["kept"]
+        assert len(failures) == 1
+        # A timeout's str() is empty, so the type is the only description there is.
+        assert "indexer 12" in failures[0] and "ReadTimeout" in failures[0]
+
+    @pytest.mark.asyncio
+    async def test_every_indexer_failing_still_raises(self, monkeypatch):
+        """Reporting a quiet day when nothing was fetched is the one lie to refuse."""
+        import httpx
+
+        from app.services import download_clients
+
+        async def fake_search(*_a, **_kw):
+            raise httpx.ReadTimeout("")
+
+        async def fake_ids(*_a, **_kw):
+            return [12, 2]
+
+        monkeypatch.setattr(download_clients, "prowlarr_search", fake_search)
+        monkeypatch.setattr(download_clients, "prowlarr_get_indexer_ids_for_tags", fake_ids)
+
+        with pytest.raises(httpx.ReadTimeout):
+            await download_clients.prowlarr_feed_by_indexer(
+                {"url": "u", "api_key": "k", "tags": ["books"]}, "ebook"
+            )
+
+    @pytest.mark.asyncio
+    async def test_no_tags_configured_stays_one_call(self, monkeypatch):
+        """With no tag filter there are no ids to fan out over."""
+        from app.services import download_clients
+
+        calls = []
+
+        async def fake_search(_s, _q, indexer_ids=None, **_kw):
+            calls.append(indexer_ids)
+            return []
+
+        monkeypatch.setattr(download_clients, "prowlarr_search", fake_search)
+        await download_clients.prowlarr_feed_by_indexer({"url": "u", "api_key": "k"}, "ebook")
+        assert calls == [None], "one combined call, every indexer, as before"
+
+
+class TestIncompleteFeedIsVisible:
+    """A feed missing an indexer must not read as a quiet day."""
+
+    @pytest.mark.asyncio
+    async def test_the_result_names_the_indexer_that_failed(self, db_path, monkeypatch):
+        async with aiosqlite.connect(db_path) as db:
+            await _seed_request(db)
+
+        _wire(monkeypatch, {"ebook": ([_release("something unrelated")],
+                                      ["indexer 12: ReadTimeout"])})
+        await run_rss_watch()
+
+        async with aiosqlite.connect(db_path) as db:
+            row = await (await db.execute(
+                "SELECT last_result FROM task_state WHERE task='auto_search'"
+            )).fetchone()
+        result = row[0]
+        assert "nothing matched" in result
+        assert "indexer 12" in result, "a blind spot must be named, not implied"
+        assert "ReadTimeout" in result
 
 
 # ── Matching ───────────────────────────────────────────────────────────────────

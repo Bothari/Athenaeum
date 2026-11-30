@@ -18,7 +18,7 @@ from datetime import date, datetime, timedelta, timezone
 from ..database import get_db
 from ..settings import get_settings, save_settings
 from ..services.download_clients import (
-    ProwlarrIndexersUnavailable, prowlarr_search, prowlarr_recent_feed,
+    ProwlarrIndexersUnavailable, prowlarr_search, prowlarr_feed_by_indexer,
     build_prowlarr_query, _detect_format, _score_result,
 )
 from ..services.request_events import log_request_event, set_request_status
@@ -679,17 +679,32 @@ async def run_rss_watch():
     feeds: dict[str, list[dict]] = {}
     failed_types: list[str] = []
     fetch_errors: list[str] = []
+    partial: list[str] = []
     for book_type in sorted({r["type"] for r in rows}):
         try:
-            feeds[book_type] = await prowlarr_recent_feed(prowlarr_cfg, book_type)
+            feeds[book_type], indexer_failures = await prowlarr_feed_by_indexer(
+                prowlarr_cfg, book_type
+            )
+            # Reached some indexers but not all: the poll is still useful, and
+            # saying so is the difference between a quiet day and a blind spot.
+            for f in indexer_failures:
+                partial.append(f"{book_type} {f}")
         except Exception as e:
-            logger.warning("rss_watch: feed fetch failed for %s: %s", book_type, e)
+            # A timeout carries no message, so without the type this line read
+            # "feed fetch failed for ebook: " and said nothing (ath-vdd).
+            detail = str(e) or type(e).__name__
+            logger.warning("rss_watch: feed fetch failed for %s: %s", book_type, detail)
             feeds[book_type] = []
             failed_types.append(book_type)
             # Prowlarr's own explanation beats ours when it has one, since the fix
             # is on its side of the line.
             if isinstance(e, ProwlarrIndexersUnavailable):
                 fetch_errors.append(str(e))
+            else:
+                fetch_errors.append(f"{book_type} feed fetch failed: {detail}")
+
+    if partial:
+        logger.warning("rss_watch: incomplete feeds — %s", "; ".join(partial))
 
     items_seen = sum(len(v) for v in feeds.values())
     if not items_seen:
@@ -729,6 +744,10 @@ async def run_rss_watch():
     parts.append(f"{snatched} snatched" if snatched else "nothing matched")
     if failed_types:
         parts.append(f"feed fetch failed for {', '.join(failed_types)}")
+    if partial:
+        # Name the indexers, not just the count: a feed that is quietly missing
+        # one indexer looks exactly like a quiet day from the outside.
+        parts.append(f"incomplete feeds ({'; '.join(partial)})")
     if errors:
         parts.append(f"{errors} error(s)")
     result = ", ".join(parts)

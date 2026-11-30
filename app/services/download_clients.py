@@ -282,6 +282,8 @@ async def prowlarr_search(
     author: str = "",
     allowed_formats: list | None = None,
     limit: int = 50,
+    indexer_ids: list[int] | None = None,
+    timeout: float = 30.0,
 ) -> list[dict]:
     """Search Prowlarr indexers. Filtered to configured tag if set.
 
@@ -298,7 +300,14 @@ async def prowlarr_search(
         return []
 
     tags = prowlarr_configured_tags(settings)
-    indexer_ids: list[int] = []
+    if indexer_ids is None:
+        indexer_ids = []
+    elif not indexer_ids:
+        # An explicit empty list would silently mean "every indexer", which is
+        # the opposite of what a caller asking for specific ones wants.
+        return []
+    else:
+        tags = []
     if tags:
         try:
             indexer_ids = await prowlarr_get_indexer_ids_for_tags(url, api_key, tags)
@@ -316,7 +325,7 @@ async def prowlarr_search(
     for cat in PROWLARR_CATEGORIES.get(book_type, []):
         params.append(("categories", str(cat)))
 
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with httpx.AsyncClient(timeout=timeout) as client:
         resp = await client.get(
             f"{url}/api/v1/search",
             params=params,
@@ -348,6 +357,12 @@ async def prowlarr_search(
 # none of the nine does.
 PROWLARR_FEED_LIMIT = 100
 
+# The feed fetch gets a far longer timeout than a targeted search. Nobody is
+# waiting on it, and MyAnonamouse answers an empty-query feed in a median 17s
+# with a p90 of 47s - 11 of 28 live calls took over 30s, which was the old
+# shared timeout, so roughly 40% of polls lost that indexer entirely (ath-vdd).
+PROWLARR_FEED_TIMEOUT = 120.0
+
 
 class ProwlarrIndexersUnavailable(Exception):
     """Prowlarr refused the search because every selected indexer is in backoff.
@@ -373,8 +388,19 @@ async def prowlarr_recent_feed(settings: dict, book_type: str, limit: int = PROW
     newest first. Items without a publishDate sort last rather than being dropped,
     since an undated item is still a candidate.
     """
+    items, _failures = await prowlarr_feed_by_indexer(settings, book_type, limit=limit)
+    return items
+
+
+async def _feed_fetch(
+    settings: dict, book_type: str, limit: int, indexer_ids: list[int] | None
+) -> list[dict]:
+    """One feed call, with the 400-about-backoff translated into something sayable."""
     try:
-        results = await prowlarr_search(settings, "", book_type=book_type, limit=limit)
+        return await prowlarr_search(
+            settings, "", book_type=book_type, limit=limit,
+            indexer_ids=indexer_ids, timeout=PROWLARR_FEED_TIMEOUT,
+        )
     except httpx.HTTPStatusError as e:
         if e.response.status_code == 400 and "indexers being unavailable" in (e.response.text or ""):
             raise ProwlarrIndexersUnavailable(
@@ -382,7 +408,72 @@ async def prowlarr_recent_feed(settings: dict, book_type: str, limit: int = PROW
                 "Prowlarr after repeated failures — check the indexers themselves"
             ) from e
         raise
-    return sorted(results, key=lambda r: r.get("publishDate") or "", reverse=True)
+
+
+async def prowlarr_feed_by_indexer(
+    settings: dict, book_type: str, limit: int = PROWLARR_FEED_LIMIT
+) -> tuple[list[dict], list[str]]:
+    """The feed fetch, one call per indexer, as (items newest-first, failures).
+
+    Fetching each indexer separately is about fault isolation, not limits.
+    Measured on the live Prowlarr: MyAnonamouse answers an empty-query feed in a
+    median 17s, p90 47s, worst 49s, while every other indexer answers in under
+    2.5s. In a single combined call the slowest indexer decides the whole
+    request, so one slow indexer returned nothing at all for the book type and
+    the poll went blind on the fast ones too.
+
+    Failures are described rather than raised, so a poll that reached three of
+    four indexers still matches against what it did get and can say what it
+    missed. If every indexer failed, the first exception is raised instead —
+    silently reporting "nothing new" when nothing was actually fetched is the
+    one outcome worth refusing to paper over.
+
+    Per-indexer fan-out needs the ids, which come from the configured tag
+    filter. With no tags set there is nothing to enumerate from, so that case
+    stays a single combined call.
+    """
+    url = (settings.get("url") or "").rstrip("/")
+    api_key = settings.get("api_key") or ""
+    if not url or not api_key:
+        return [], []
+
+    indexer_ids: list[int] = []
+    tags = prowlarr_configured_tags(settings)
+    if tags:
+        try:
+            indexer_ids = await prowlarr_get_indexer_ids_for_tags(url, api_key, tags)
+        except Exception as e:
+            logger.warning("feed: indexer lookup failed, falling back to one call: %s", e)
+
+    if not indexer_ids:
+        items = await _feed_fetch(settings, book_type, limit, None)
+        return _newest_first(items), []
+
+    settled = await asyncio.gather(
+        *(_feed_fetch(settings, book_type, limit, [iid]) for iid in indexer_ids),
+        return_exceptions=True,
+    )
+
+    items: list[dict] = []
+    failures: list[str] = []
+    for iid, outcome in zip(indexer_ids, settled):
+        if isinstance(outcome, BaseException):
+            # A timeout's str() is empty, so the type is the only description
+            # there is — without it the log said "feed fetch failed for ebook: ".
+            detail = str(outcome) or type(outcome).__name__
+            failures.append(f"indexer {iid}: {detail}")
+            logger.warning("feed: indexer %s failed for %s: %s", iid, book_type, detail)
+        else:
+            items.extend(outcome)
+
+    if failures and not items:
+        raise next(o for o in settled if isinstance(o, BaseException))
+
+    return _newest_first(items), failures
+
+
+def _newest_first(items: list[dict]) -> list[dict]:
+    return sorted(items, key=lambda r: r.get("publishDate") or "", reverse=True)
 
 
 # ── Downloader lookup helpers ──────────────────────────────────────────────────
