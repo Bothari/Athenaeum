@@ -92,7 +92,11 @@
 				{d.title || '—'}
 			{/if}
 			{#if d.grab_source === 'manual'}
-				<Badge variant="neutral" small title="Picked by hand, not by auto-search">manual</Badge>
+				<Badge variant="neutral" small title="Picked by hand, not automatically">manual</Badge>
+			{:else if d.grab_source === 'rss'}
+				<Badge variant="neutral" small title="Matched from an indexer feed by the RSS watch">
+					rss
+				</Badge>
 			{/if}
 		</td>
 		<td class="dim hide-mobile">{d.indexer || '—'}</td>
