@@ -272,3 +272,188 @@ class TestScoreReleaseChoosesAPath:
         """The other live false positive at 60, same cause."""
         assert score_metadata("A Throne Betrayed", "Julie Kagawa, J T Nicholas",
                               "The Thorn of Emberlain", "Scott Lynch") <= 55
+
+
+class TestSearchUsesTheSamePaths:
+    """A targeted search is the same fan-out as the feed, with search terms.
+
+    Before ath-m5n only the background poll read the richer feed, so a person
+    searching by hand - and search-on-request, which is the only targeted search
+    a request ever gets - still had everything judged by filename. Verified
+    against the live indexer: four queries returned identical guid sets through
+    both APIs, so this is the same search with more fields.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _clear_caps(self):
+        from app.services import download_clients
+
+        download_clients._BOOK_CAPS_CACHE.clear()
+        yield
+        download_clients._BOOK_CAPS_CACHE.clear()
+
+    @pytest.mark.asyncio
+    async def test_a_book_aware_indexer_is_queried_through_torznab(self, monkeypatch):
+        from app.services import download_clients
+
+        asked: dict = {}
+
+        async def fake_torznab(settings, indexer_id, book_type, limit, query="", timeout=None):
+            asked["torznab"] = (indexer_id, query, book_type)
+            return [{"title": "x", "book_title": "The Commander", "book_author": "Will Wight"}]
+
+        async def fake_ids(*_a, **_kw):
+            return [12]
+
+        download_clients._BOOK_CAPS_CACHE[("http://p", 12)] = True
+        monkeypatch.setattr(download_clients, "_torznab_fetch", fake_torznab)
+        monkeypatch.setattr(download_clients, "prowlarr_get_indexer_ids_for_tags", fake_ids)
+
+        out = await download_clients.prowlarr_search(
+            {"url": "http://p", "api_key": "k", "tags": ["books"]},
+            "The Commander Wight", book_type="ebook",
+            title="The Commander", author="Will Wight",
+        )
+
+        assert asked["torznab"] == (12, "The Commander Wight", "ebook")
+        assert out[0]["book_title"] == "The Commander"
+
+    @pytest.mark.asyncio
+    async def test_an_indexer_without_metadata_still_uses_the_json_api(self, monkeypatch):
+        from app.services import download_clients
+
+        asked: dict = {}
+
+        async def fake_json(settings, book_type, limit, indexer_ids, query="", timeout=None):
+            asked["json"] = (tuple(indexer_ids or ()), query)
+            return [{"title": "The Commander by Will Wight [ENG / EPUB]"}]
+
+        async def fake_ids(*_a, **_kw):
+            return [2]
+
+        download_clients._BOOK_CAPS_CACHE[("http://p", 2)] = False
+        monkeypatch.setattr(download_clients, "_json_fetch", fake_json)
+        monkeypatch.setattr(download_clients, "prowlarr_get_indexer_ids_for_tags", fake_ids)
+
+        out = await download_clients.prowlarr_search(
+            {"url": "http://p", "api_key": "k", "tags": ["books"]},
+            "The Commander Wight", book_type="ebook",
+            title="The Commander", author="Will Wight",
+        )
+
+        assert asked["json"] == ((2,), "The Commander Wight")
+        assert out[0]["title"].startswith("The Commander by")
+
+    @pytest.mark.asyncio
+    async def test_both_kinds_of_indexer_in_one_search(self, monkeypatch):
+        """The live case: metadata from one indexer, filenames from the other,
+        ordered together by relevance."""
+        from app.services import download_clients
+
+        async def fake_torznab(_s, _iid, _bt, _l, query="", timeout=None):
+            return [{"title": "The Bone Ship's Wake by R J Barker [ENG / EPUB]",
+                     "book_title": "The Bone Ship's Wake", "book_author": "R J Barker"},
+                    {"title": "The Bone Ships by R J Barker [ENG / EPUB]",
+                     "book_title": "The Bone Ships", "book_author": "R J Barker"}]
+
+        async def fake_json(_s, _bt, _l, _ids, query="", timeout=None):
+            return [{"title": "R.J.Barker.-.[Tide.Child.01].-.The.Bone.Ships.(epub)"}]
+
+        async def fake_ids(*_a, **_kw):
+            return [12, 2]
+
+        download_clients._BOOK_CAPS_CACHE[("http://p", 12)] = True
+        download_clients._BOOK_CAPS_CACHE[("http://p", 2)] = False
+        monkeypatch.setattr(download_clients, "_torznab_fetch", fake_torznab)
+        monkeypatch.setattr(download_clients, "_json_fetch", fake_json)
+        monkeypatch.setattr(download_clients, "prowlarr_get_indexer_ids_for_tags", fake_ids)
+
+        out = await download_clients.prowlarr_search(
+            {"url": "http://p", "api_key": "k", "tags": ["books"]},
+            "Bone Ships Barker", book_type="ebook",
+            title="The Bone Ships", author="RJ Barker",
+        )
+
+        assert len(out) == 3, "every indexer's results are merged"
+        # The exact match leads, and it leads because of the metadata.
+        assert out[0]["book_title"] == "The Bone Ships"
+
+    @pytest.mark.asyncio
+    async def test_one_indexer_failing_does_not_lose_the_search(self, monkeypatch):
+        from app.services import download_clients
+
+        async def fake_torznab(*_a, **_kw):
+            raise TimeoutError()
+
+        async def fake_json(*_a, **_kw):
+            return [{"title": "kept"}]
+
+        async def fake_ids(*_a, **_kw):
+            return [12, 2]
+
+        download_clients._BOOK_CAPS_CACHE[("http://p", 12)] = True
+        download_clients._BOOK_CAPS_CACHE[("http://p", 2)] = False
+        monkeypatch.setattr(download_clients, "_torznab_fetch", fake_torznab)
+        monkeypatch.setattr(download_clients, "_json_fetch", fake_json)
+        monkeypatch.setattr(download_clients, "prowlarr_get_indexer_ids_for_tags", fake_ids)
+
+        out = await download_clients.prowlarr_search(
+            {"url": "http://p", "api_key": "k", "tags": ["books"]}, "q",
+        )
+        assert [r["title"] for r in out] == ["kept"]
+
+    @pytest.mark.asyncio
+    async def test_every_indexer_failing_raises(self, monkeypatch):
+        """A search that reached nothing must not look like a search with no hits."""
+        from app.services import download_clients
+
+        async def boom(*_a, **_kw):
+            raise TimeoutError()
+
+        async def fake_ids(*_a, **_kw):
+            return [12]
+
+        download_clients._BOOK_CAPS_CACHE[("http://p", 12)] = True
+        monkeypatch.setattr(download_clients, "_torznab_fetch", boom)
+        monkeypatch.setattr(download_clients, "prowlarr_get_indexer_ids_for_tags", fake_ids)
+
+        with pytest.raises(TimeoutError):
+            await download_clients.prowlarr_search(
+                {"url": "http://p", "api_key": "k", "tags": ["books"]}, "q",
+            )
+
+    @pytest.mark.asyncio
+    async def test_named_indexer_ids_stay_a_single_call(self, monkeypatch):
+        """What stops the fan-out recursing: an explicit id list is one call."""
+        from app.services import download_clients
+
+        calls = []
+
+        class _Resp:
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return [{"title": "one"}]
+
+        class _Client:
+            def __init__(self, **_kw):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_a):
+                return False
+
+            async def get(self, url, **kw):
+                calls.append(url)
+                return _Resp()
+
+        monkeypatch.setattr(download_clients.httpx, "AsyncClient", _Client)
+        out = await download_clients.prowlarr_search(
+            {"url": "http://p", "api_key": "k", "tags": ["books"]}, "q", indexer_ids=[12],
+        )
+        assert [c for c in calls if c.endswith("/api/v1/search")], "the JSON API, once"
+        assert len(calls) == 1
+        assert out == [{"title": "one"}]

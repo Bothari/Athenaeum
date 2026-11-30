@@ -715,6 +715,12 @@ async def _search_releases(
             "seeders": r.get("seeders"),
             "leechers": r.get("leechers"),
             "age": r.get("age"),
+            # What the indexer itself says this is, where it said anything. Shown
+            # beside the release name because it is the authoritative answer to
+            # "which book is this?", and because it explains the relevance number:
+            # a release scored on these did not have to be parsed (ath-j1f).
+            "book_title": r.get("book_title") or None,
+            "book_author": r.get("book_author") or None,
             "score": score,
             "rejected_because": why,
             # Two separate gates, and conflating them is what made the old 60/40
@@ -804,6 +810,8 @@ async def search_all_requests():
                 "info_url": r.get("infoUrl"),
                 "seeders": r.get("seeders"),
                 "age": r.get("age"),
+                "book_title": r.get("book_title") or None,
+                "book_author": r.get("book_author") or None,
             }
         return {"request_id": row["id"], "book_title": row["title"],
                 "author": row["author"] or "", "type": row["type"],

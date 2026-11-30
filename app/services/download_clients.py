@@ -413,6 +413,7 @@ async def prowlarr_search(
         return []
     else:
         tags = []
+    fan_out = False
     if tags:
         try:
             indexer_ids = await prowlarr_get_indexer_ids_for_tags(url, api_key, tags)
@@ -420,8 +421,27 @@ async def prowlarr_search(
                 logger.warning("Prowlarr tags %s matched no enabled indexers — returning empty results", tags)
                 return []
             logger.info("Prowlarr tags %s → indexer IDs: %s", tags, indexer_ids)
+            fan_out = True
         except Exception as e:
             logger.warning("Prowlarr tag lookup failed, searching all indexers: %s", e)
+
+    if fan_out:
+        # Ask each indexer separately, so a book-aware indexer can be read
+        # through its torznab feed and its author/booktitle reach the scorer
+        # (ath-m5n). A caller that named indexer_ids itself is asking for one
+        # specific call and gets the JSON path below, which is also what stops
+        # this recursing through _json_fetch.
+        results, failures = await _search_by_indexer(
+            settings, indexer_ids, book_type, limit, query, timeout
+        )
+        if failures and not results:
+            raise failures[0][1]
+        for iid, exc in failures:
+            logger.warning(
+                "prowlarr: indexer %s failed for %r: %s",
+                iid, query, str(exc) or type(exc).__name__,
+            )
+        return _rank_and_filter(results, title, author, allowed_formats)
 
     # Build params as list of tuples so we can repeat indexerIds/categories for each value
     params: list[tuple] = [("query", query), ("type", "search"), ("limit", str(limit))]
@@ -439,11 +459,20 @@ async def prowlarr_search(
         resp.raise_for_status()
         results = resp.json()
 
+    return _rank_and_filter(results, title, author, allowed_formats)
+
+
+def _rank_and_filter(
+    results: list[dict], title: str, author: str, allowed_formats: list | None
+) -> list[dict]:
+    """Relevance order and the format filter, shared by both fetch paths.
+
+    Scoring goes through score_release, so a result carrying the indexer's own
+    author and title is ordered by that rather than by its filename.
+    """
     if title and results:
         results = sorted(
-            results,
-            key=lambda r: _score_result(r.get("title", ""), title, author),
-            reverse=True,
+            results, key=lambda r: score_release(r, title, author), reverse=True
         )
     if allowed_formats:
         allowed_lower = {f.lower() for f in allowed_formats}
@@ -497,14 +526,24 @@ async def prowlarr_recent_feed(settings: dict, book_type: str, limit: int = PROW
     return items
 
 
-async def _feed_fetch(
-    settings: dict, book_type: str, limit: int, indexer_ids: list[int] | None
+async def _json_fetch(
+    settings: dict,
+    book_type: str,
+    limit: int,
+    indexer_ids: list[int] | None,
+    query: str = "",
+    timeout: float = PROWLARR_FEED_TIMEOUT,
 ) -> list[dict]:
-    """One feed call, with the 400-about-backoff translated into something sayable."""
+    """One call through Prowlarr's JSON API, for an indexer with no book metadata.
+
+    The 400 Prowlarr answers with when every selected indexer is in its failure
+    backoff is translated here into something sayable, rather than surfacing as
+    an unexplained HTTP error.
+    """
     try:
         return await prowlarr_search(
-            settings, "", book_type=book_type, limit=limit,
-            indexer_ids=indexer_ids, timeout=PROWLARR_FEED_TIMEOUT,
+            settings, query, book_type=book_type, limit=limit,
+            indexer_ids=indexer_ids, timeout=timeout,
         )
     except httpx.HTTPStatusError as e:
         if e.response.status_code == 400 and "indexers being unavailable" in (e.response.text or ""):
@@ -649,18 +688,30 @@ def _parse_torznab_feed(xml_text: str) -> list[dict]:
     return out
 
 
-async def _torznab_feed_fetch(
-    settings: dict, indexer_id: int, book_type: str, limit: int
+async def _torznab_fetch(
+    settings: dict,
+    indexer_id: int,
+    book_type: str,
+    limit: int,
+    query: str = "",
+    timeout: float = PROWLARR_FEED_TIMEOUT,
 ) -> list[dict]:
-    """One indexer's recent items, through its torznab feed."""
+    """One indexer, through its torznab feed, with or without search terms.
+
+    An empty query is the recent-items feed; a query is an ordinary search.
+    Verified against the JSON API for the same indexer: four different queries
+    returned identical guid sets, so this is the same search with more fields.
+    """
     url = (settings.get("url") or "").rstrip("/")
     api_key = settings.get("api_key") or ""
     params: dict = {"t": "search", "apikey": api_key, "limit": str(limit)}
+    if query:
+        params["q"] = query
     cats = PROWLARR_CATEGORIES.get(book_type, [])
     if cats:
         params["cat"] = ",".join(str(c) for c in cats)
 
-    async with httpx.AsyncClient(timeout=PROWLARR_FEED_TIMEOUT) as client:
+    async with httpx.AsyncClient(timeout=timeout) as client:
         resp = await client.get(f"{url}/{indexer_id}/api", params=params)
         resp.raise_for_status()
     return _parse_torznab_feed(resp.text)
@@ -702,36 +753,74 @@ async def prowlarr_feed_by_indexer(
             logger.warning("feed: indexer lookup failed, falling back to one call: %s", e)
 
     if not indexer_ids:
-        items = await _feed_fetch(settings, book_type, limit, None)
+        items = await _json_fetch(settings, book_type, limit, None)
         return _newest_first(items), []
 
+    items, failures = await _search_by_indexer(
+        settings, indexer_ids, book_type, limit, "", PROWLARR_FEED_TIMEOUT
+    )
+    if failures and not items:
+        raise failures[0][1]
+
+    described = []
+    for iid, exc in failures:
+        # A timeout's str() is empty, so the type is the only description there
+        # is — without it the log said "feed fetch failed for ebook: ".
+        detail = str(exc) or type(exc).__name__
+        described.append(f"indexer {iid}: {detail}")
+        logger.warning("feed: indexer %s failed for %s: %s", iid, book_type, detail)
+
+    return _newest_first(items), described
+
+
+async def _search_by_indexer(
+    settings: dict,
+    indexer_ids: list[int],
+    book_type: str,
+    limit: int,
+    query: str,
+    timeout: float,
+) -> tuple[list[dict], list[tuple[int, BaseException]]]:
+    """Ask each indexer separately, concurrently, and merge what answered.
+
+    One fetch path for both the background feed (an empty query) and a targeted
+    search, because the reasons for going per indexer are the same either way:
+
+    Fault isolation. Measured on the live Prowlarr, MyAnonamouse answers an
+    empty-query feed in a median 17s, p90 47s, worst 49s, while every other
+    indexer answers under 2.5s. In a single combined call the slowest indexer
+    decides the whole request, so one slow indexer returned nothing for the book
+    type and the poll went blind on the fast ones too.
+
+    Metadata. The choice of API is per indexer, and only a per-indexer call can
+    make it: one that advertises book search is read through its torznab feed,
+    where author and booktitle survive, and one that does not keeps the JSON
+    path and gains nothing from the extra parsing (ath-j1f, ath-m5n).
+
+    Failures are returned, not raised, so a call that reached three of four
+    indexers still works with what it got and can say what it missed. The
+    caller decides what to do when everything failed.
+    """
+    url = (settings.get("url") or "").rstrip("/")
+    api_key = settings.get("api_key") or ""
+
     async def fetch_one(iid: int) -> list[dict]:
-        # An indexer that describes books structurally is worth reading through
-        # the richer feed; one that does not gains nothing from the extra parsing.
         if await prowlarr_indexer_has_book_metadata(url, api_key, iid):
-            return await _torznab_feed_fetch(settings, iid, book_type, limit)
-        return await _feed_fetch(settings, book_type, limit, [iid])
+            return await _torznab_fetch(settings, iid, book_type, limit, query, timeout)
+        return await _json_fetch(settings, book_type, limit, [iid], query, timeout)
 
     settled = await asyncio.gather(
         *(fetch_one(iid) for iid in indexer_ids), return_exceptions=True
     )
 
     items: list[dict] = []
-    failures: list[str] = []
+    failures: list[tuple[int, BaseException]] = []
     for iid, outcome in zip(indexer_ids, settled):
         if isinstance(outcome, BaseException):
-            # A timeout's str() is empty, so the type is the only description
-            # there is — without it the log said "feed fetch failed for ebook: ".
-            detail = str(outcome) or type(outcome).__name__
-            failures.append(f"indexer {iid}: {detail}")
-            logger.warning("feed: indexer %s failed for %s: %s", iid, book_type, detail)
+            failures.append((iid, outcome))
         else:
             items.extend(outcome)
-
-    if failures and not items:
-        raise next(o for o in settled if isinstance(o, BaseException))
-
-    return _newest_first(items), failures
+    return items, failures
 
 
 def _newest_first(items: list[dict]) -> list[dict]:
