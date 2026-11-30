@@ -111,6 +111,25 @@ _SCORE_STOP = frozenset({
     "a", "an", "the", "of", "by", "and", "in", "to", "for", "&", "or", "with",
     "from", "at", "on", "its",
 })
+# A dot or underscore between words is a separator, not punctuation: usenet
+# indexers name releases 'Will.Wight.-.The.Commander.(epub)' as a matter of
+# course. Without folding these to spaces the whole release title fuzzes as one
+# token, which cost a correct match 40 points (ath-1wh).
+# Preserved only between two digits, so a version or series position ('1.5')
+# survives while '2026.Will' and 'S.A.' both fold.
+_SEPARATOR_RE = re.compile(r'\.(?!\d)|(?<!\d)\.|_')
+
+# A bracketed segment is metadata the indexer bolted on - series, language,
+# format, flags - never part of the book's title. It therefore must not be read
+# as evidence that this is a different book; see _apply_prefix_penalty.
+_BRACKETED_RE = re.compile(r'[\[\(\{][^\]\)\}]*[\]\)\}]')
+
+
+def _normalise_release_title(title: str) -> str:
+    """Lowercase a release title and fold separator punctuation to spaces."""
+    return re.sub(r'\s+', ' ', _SEPARATOR_RE.sub(' ', title.lower())).strip()
+
+
 _SCORE_FORMAT_NOISE = frozenset({
     "mp3", "m4b", "m4a", "flac", "epub", "mobi", "pdf", "azw3", "lit", "ogg",
     "opus", "aac", "wav", "cbz", "cbr", "audiobook", "ebook", "unabridged",
@@ -161,7 +180,7 @@ def _score_result(result_title: str, original_title: str, author: str = "") -> i
         from rapidfuzz import fuzz
     except ImportError:
         return 50
-    clean_result = result_title.lower()
+    clean_result = _normalise_release_title(result_title)
     full = original_title.lower()
     main = _strip_subtitle(original_title).lower()
 
@@ -216,7 +235,13 @@ def _apply_prefix_penalty(score: int, clean_result: str, full_title: str, author
     if author:
         noise = noise | set(re.sub(r'[^\w\s]', ' ', author.lower()).split())
 
-    result_tokens = re.sub(r'[^\w\s]', ' ', clean_result).split()
+    # For the positional check below, drop bracketed metadata first. A series
+    # designation sitting in front of the title ('[The Last Horizon 05] - The
+    # Commander') is not the signal this penalty is looking for, but it reads
+    # identically to one positionally, and capped every such release at 40.
+    unbracketed_tokens = re.sub(
+        r'[^\w\s]', ' ', _BRACKETED_RE.sub(' ', clean_result)
+    ).split()
     query_keywords = [
         t for t in re.sub(r'[^\w\s]', ' ', full_title).split()
         if t not in _SCORE_STOP and len(t) > 1
@@ -235,16 +260,43 @@ def _apply_prefix_penalty(score: int, clean_result: str, full_title: str, author
     # 2. Prefix extra word penalty
     query_kw_set = set(query_keywords)
     first_match = next(
-        (i for i, t in enumerate(result_tokens) if t in query_kw_set),
-        len(result_tokens),
+        (i for i, t in enumerate(unbracketed_tokens) if t in query_kw_set),
+        len(unbracketed_tokens),
     )
     prefix_extra = [
-        t for t in result_tokens[:first_match]
-        if t not in noise and len(t) > 1
+        t for t in unbracketed_tokens[:first_match]
+        # A bare number in front of the title is a series position or a year,
+        # not a word from a different title.
+        if t not in noise and len(t) > 1 and not t.isdigit()
     ]
     if prefix_extra:
         cap = 55 if len(prefix_extra) == 1 else 40
         score = min(score, cap)
+
+    # 3. Suffix extra words. token_set_ratio ignores tokens the result has and
+    #    the query does not, so a sequel whose title merely extends the wanted
+    #    one scores a perfect 100: 'The Bone Ships Wake' against a request for
+    #    'The Bone Ships'. Before separator folding this was masked by accident
+    #    for dot-separated names, because the bracketed series segment capped
+    #    them anyway (ath-1wh) - so the masking went away with that fix, and a
+    #    real wrong-book grab was live at the feed's threshold.
+    #
+    #    A trailing word is weaker evidence than a leading one: '(retail)',
+    #    '(epub)', a year and a narrator credit all legitimately follow a title,
+    #    which is why the cap here is 80 rather than 55. That is below the feed's
+    #    85, so nothing of this shape is grabbed unattended, and above the
+    #    targeted search's 60, so a person who searched still sees it ranked.
+    last_match = max(
+        (i for i, t in enumerate(unbracketed_tokens) if t in query_kw_set),
+        default=-1,
+    )
+    if last_match >= 0:
+        suffix_extra = [
+            t for t in unbracketed_tokens[last_match + 1:]
+            if t not in noise and len(t) > 1 and not t.isdigit()
+        ]
+        if suffix_extra:
+            score = min(score, 80)
 
     return score
 
