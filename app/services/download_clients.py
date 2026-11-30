@@ -145,9 +145,25 @@ def _author_surname(author: str) -> str:
     return tokens[-1] if tokens else ""
 
 
+# "Frankenstein, or The Modern Prometheus" is one book with a subtitle, not a
+# title with an extra word bolted on, and the check in score_metadata is strict
+# enough that the difference decides a grab. Colon subtitles are already handled
+# by _strip_subtitle; this is the other common form.
+_OR_SUBTITLE_RE = re.compile(r',\s+or\s+.*$', re.IGNORECASE)
+
+# An apostrophe inside a word is not a separator: spacing it out tokenises
+# "ship's" as ship + s, and "The Bone Ship's Wake" then does not contain
+# "ships", which is exactly how a sequel passed for the book it is a sequel to
+# (ath-ugc). Done inline rather than through a shared helper so this branch does
+# not depend on the release-name scoring work, which fixes the same thing for
+# the other path.
+_TITLE_APOSTROPHES = str.maketrans({"'": "", "\u2019": "", "\u02bc": ""})
+
+
 def _title_tokens(title: str) -> list[str]:
     """Meaningful words of a title, for comparing one clean title against another."""
-    stripped = _strip_subtitle(title).lower()
+    stripped = _OR_SUBTITLE_RE.sub("", _strip_subtitle(title)).lower()
+    stripped = stripped.translate(_TITLE_APOSTROPHES)
     return [
         t for t in re.sub(r"[^\w\s]", " ", stripped).split()
         if t not in _SCORE_STOP and len(t) > 1
@@ -200,7 +216,13 @@ def score_metadata(
         # 'The Bone Ships'. The caps match what _score_result applies, so the two
         # paths agree about the same book.
         t_score = int(fuzz.token_sort_ratio(" ".join(want), " ".join(got)))
-        cap = 80 if got[:len(want)] == want else 55
+        # Firmly, and unlike the release-name path: a booktitle attribute holds a
+        # title and nothing else. There is no '(retail)', no year and no narrator
+        # credit to excuse an extra word, so an extra word means a different book
+        # - 'The Bone Ship's Wake' is not 'The Bone Ships'. The name path keeps
+        # its softer 80 for a trailing extra, where the extra really might be
+        # noise (ath-5qw).
+        cap = 55
     else:
         t_score = int(fuzz.token_sort_ratio(" ".join(want), " ".join(got)))
 

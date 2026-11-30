@@ -457,3 +457,29 @@ class TestSearchUsesTheSamePaths:
         assert [c for c in calls if c.endswith("/api/v1/search")], "the JSON API, once"
         assert len(calls) == 1
         assert out == [{"title": "one"}]
+
+
+class TestAnExtraWordInAStructuredTitle:
+    """A booktitle field holds a title and nothing else.
+
+    Reported from the dogfood UI: 'The Bone Ship's Wake' showed an 82% match for
+    a request for 'The Bone Ships'. Two faults behind it - the apostrophe stopped
+    the extra word being recognised, and the trailing-extra cap was the release
+    name path's lenient 80. There is no '(retail)' or narrator credit in a
+    booktitle to excuse an extra word, so here it means a different book.
+    """
+
+    def test_the_reported_case_is_declined(self):
+        s = score_metadata("The Bone Ship's Wake", "R J Barker",
+                           "The Bone Ships", "RJ Barker")
+        assert s <= 55, "a sequel must not pass the targeted search's 60 either"
+
+    def test_a_colon_subtitle_is_still_the_same_book(self):
+        assert score_metadata("Money to Burn: The Unvarnished Truth About Leon Black",
+                              "William D Cohan", "Money to Burn", "William D. Cohan") == 100
+
+    def test_an_or_subtitle_is_still_the_same_book(self):
+        """The strictness must not refuse 'Frankenstein, or The Modern
+        Prometheus' for a request recorded as 'Frankenstein'."""
+        assert score_metadata("Frankenstein, or The Modern Prometheus", "Mary Shelley",
+                              "Frankenstein", "Mary Shelley") == 100
